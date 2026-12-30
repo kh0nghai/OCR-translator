@@ -19,6 +19,8 @@ from pathlib import Path
 # Không dùng Intel MKL: bản dịch giống hệt, tốc độ như nhau nhưng commit RAM giảm
 # ~3 lần, và gỡ mô hình thì trả lại RAM sạch sẽ. Phải đặt trước khi import ctranslate2.
 os.environ.setdefault("CT2_USE_MKL", "0")
+# Dịch xong thì luồng phụ ngủ ngay. Mặc định chúng quay không thêm 0,2 s sau mỗi câu, đốt trọn mấy nhân CPU.
+os.environ.setdefault("KMP_BLOCKTIME", "0")
 
 MODELS_DIR = Path(__file__).resolve().parent / "models"
 _SENT_SPLIT = re.compile(r"(?<=[.!?。！？])\s+|(?<=[。！？])")
@@ -31,6 +33,7 @@ class OfflineModel:
     dirname = ""
     files: list[str] = []
     size_mb = 0
+    threads = 1  # thêm luồng nhanh hơn chút ít nhưng tốn CPU gấp mấy lần, giành với game
 
     def __init__(self):
         self._translator = None
@@ -67,7 +70,7 @@ class OfflineModel:
             self._load_tokenizers()
             self._translator = ctranslate2.Translator(
                 str(self.dir), device="cpu", compute_type="int8",
-                intra_threads=max(1, min(4, (os.cpu_count() or 2) // 2)),
+                intra_threads=self.threads,
             )
             self.last_used = time.time()
 
@@ -172,6 +175,7 @@ class Nllb600M(OfflineModel):
     dirname = "nllb-200-600M-int8"
     files = ["config.json", "shared_vocabulary.txt", "sentencepiece.bpe.model", "model.bin"]
     size_mb = 650
+    threads = 2  # mô hình lớn, một luồng thì chờ lâu quá
 
     CODES = {
         "en": "eng_Latn", "vi": "vie_Latn", "ja": "jpn_Jpan", "ko": "kor_Hang",

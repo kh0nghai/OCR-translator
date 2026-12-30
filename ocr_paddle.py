@@ -44,6 +44,7 @@ class _Model:
         # không import rapidocr: chỉ cần file mô hình của nó, còn gói đó kéo theo nhiều thư viện nặng
         self.path = Path(find_spec("rapidocr").origin).parent / "models" / filename
         self.free_axes = free_axes
+        self.busy = 0.0  # tổng số giây đã chiếm GPU
         self.sessions: dict[tuple, list] = {}  # cỡ -> [phiên, thời gian ngủ, thời gian lấy kết quả nhanh nhất]
 
     def _open(self, shape: tuple[int, ...]) -> list:
@@ -84,7 +85,9 @@ class _Model:
         self.sessions[x.shape] = slot  # cỡ vừa dùng nằm cuối
         if len(self.sessions) > KEEP_SIZES:
             del self.sessions[next(iter(self.sessions))]
+        start = time.perf_counter()
         out, wait = self._run(slot, x)
+        self.busy += time.perf_counter() - start
         # chỉnh thời gian ngủ theo tải GPU hiện tại, nhắm dậy sớm hơn GPU khoảng 2 ms
         early = wait - slot[2]
         slot[1] = slot[1] * 0.9 if early < 0.0007 else max(0.0, slot[1] + 0.5 * (early - 0.002))
@@ -233,6 +236,10 @@ class PaddleOcr:
         for lines, w in ((GROUP, SHORT), *((1, w) for w in REC_WIDTHS[:3])):  # cỡ 1920 rất hiếm: gặp mới nạp
             self._rec.run(np.zeros((lines, 3, REC_HEIGHT, w), np.float32))
         self._chars = ["", *self._rec.metadata("character").splitlines(), " "]  # 0 = không có chữ
+
+    @property
+    def busy(self) -> float:
+        return self._det.busy + self._rec.busy
 
     # ---- bước 1: tìm dòng
     def _find_lines(self, bgr: np.ndarray) -> list[tuple[int, int, int, int]]:

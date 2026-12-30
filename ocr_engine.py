@@ -321,6 +321,8 @@ class LineFilter:
     - stats: dòng thông số hiệu năng/mạng: "FPS 60", "ping 46ms", "46 ms", "loss 0/0",
       "choke 0/0", và dòng toàn số/mã (vd "3622 11770790 6ad98ee8"). Chỉ bắt khi từ khoá đi
       kèm con số, nên chữ "PING" đứng riêng (phím đánh dấu trong game) vẫn được dịch.
+      Cả số kèm đơn vị ("4.9 MB", "5:19 PM"), link, tên tài khoản: dịch ra vẫn y nguyên.
+    - target: tiếng đích; là "vi" thì bỏ qua luôn các dòng vốn đã là tiếng Việt.
     - words: từ khoá người dùng tự thêm (cách nhau dấu phẩy), khớp nguyên từ, không phân biệt hoa thường.
     """
     STATS = re.compile(
@@ -329,8 +331,14 @@ class LineFilter:
         re.IGNORECASE,
     )
 
-    def __init__(self, stats: bool = True, words: str = ""):
-        self.stats = stats
+    # số kèm đơn vị, giờ, phần trăm ("4.9 MB", "0.1 MB/s 43 Mbps", "5:19 PM"); link và tên tài khoản
+    PLAIN = re.compile(
+        r"(?:\W*\d[\d.,:]*\s*(?:[KMGT]?i?B(?:/s|ps)?|[KMG]bps|%|[KMG]?Hz|°[CF]|[AP]M|px)(?!\w)\W*)+"
+        r"|\S*(?:https?:/|www\.)\S*|@\w+", re.IGNORECASE)
+    VIETNAMESE = re.compile(r"[ăđĩũơưẠ-ỹ]", re.IGNORECASE)  # các chữ chỉ tiếng Việt mới có
+
+    def __init__(self, stats: bool = True, words: str = "", target: str = ""):
+        self.stats, self.target = stats, target
         kws = [w.strip() for w in words.split(",") if w.strip()]
         self.words = re.compile(
             r"(?<!\w)(?:" + "|".join(re.escape(w) for w in kws) + r")(?!\w)", re.IGNORECASE
@@ -346,7 +354,9 @@ class LineFilter:
         return letters / len(alnum) < 0.35
 
     def skip(self, text: str) -> bool:
-        if self.stats and (self.STATS.search(text) or self._mostly_code(text)):
+        if self.stats and (self.STATS.search(text) or self._mostly_code(text) or self.PLAIN.fullmatch(text.strip())):
+            return True
+        if self.target == "vi" and self.VIETNAMESE.search(text):  # đã là tiếng Việt
             return True
         return bool(self.words and self.words.search(text))
 

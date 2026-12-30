@@ -127,7 +127,8 @@ class Translator:
         self.lock = threading.Lock()
         self.cache: dict[str, str] = {}
         self.templates: dict[str, tuple[list[str], str]] = {}
-        self._dirty = 0
+        self._drafts: dict[tuple, str] = {}  # bản dịch tạm của chữ có thể còn đang chạy ra
+        self._dirty, self._saved_at = 0, time.monotonic()
         try:
             saved = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
             # làm sạch bản dịch lặp từ do bản cũ lưu lại ("gas gas gas ...")
@@ -197,6 +198,17 @@ class Translator:
             return f"Google tạm khoá, thử lại sau {int(wait)}s • đang dùng {self.fallback_name}"
         return self.last_provider
 
+    def draft(self, texts: list[str], sl: str, tl: str) -> list[str]:
+        """Dịch tạm bằng mô hình offline. Không lưu vào cache, nhưng nhớ lại để khỏi dịch câu đó lần nữa."""
+        with self.lock:
+            todo = [t for t in dict.fromkeys(texts) if (t, sl, tl) not in self._drafts]
+            if todo:
+                for t, r in zip(todo, self.offline.translate(todo, sl, tl)):
+                    self._drafts[t, sl, tl] = r
+            out = [self._drafts[t, sl, tl] for t in texts]
+            self._drafts = dict(list(self._drafts.items())[-200:])
+            return out
+
     def translate_many(self, texts: list[str], sl: str, tl: str) -> list[str]:
         with self.lock:
             todo = [t for t in dict.fromkeys(texts) if self._lookup(t, sl, tl) is None]
@@ -207,7 +219,7 @@ class Translator:
                     self.cache[self._key(t, tl, tag)] = r
                     self._remember_template(t, tl, r)
                 self._dirty += len(todo)
-                if self._dirty >= 10:
+                if self._dirty >= 10 and time.monotonic() - self._saved_at > 60:
                     self.save()
             else:
                 self.last_provider = "cache"
@@ -223,7 +235,12 @@ class Translator:
                 time.sleep(gap)
             self.last_call[p.name] = time.time()
             try:
-                out = p.translate(texts, sl, tl)
+                if p is self.offline:  # câu vừa dịch tạm xong thì dùng luôn
+                    new = [t for t in texts if (t, sl, tl) not in self._drafts]
+                    done = dict(zip(new, p.translate(new, sl, tl))) if new else {}
+                    out = [done[t] if t in done else self._drafts[t, sl, tl] for t in texts]
+                else:
+                    out = p.translate(texts, sl, tl)
                 self.strikes[p.name] = 0
                 self.last_provider = getattr(p, "display_name", p.name)
                 if p is not self.google:
@@ -246,6 +263,6 @@ class Translator:
             self.cache = dict(list(self.cache.items())[-10000:])
         try:
             CACHE_PATH.write_text(json.dumps(self.cache, ensure_ascii=False), encoding="utf-8")
-            self._dirty = 0
+            self._dirty, self._saved_at = 0, time.monotonic()
         except OSError:
             pass
