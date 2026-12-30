@@ -213,6 +213,7 @@ def _same_text(a: str, b: str) -> bool:
 def _digit_key(text: str) -> str:
     """Bỏ các con số để nhận ra bộ đếm đang chạy: 'FPS 60 ping 46ms' ~ 'FPS 61 ping 47ms'."""
     return re.sub(r"\d+", "#", " ".join(text.lower().split()))
+STILL_SPEED = 60        # px/giây: chậm hơn mức này thì coi như đã dừng
 TRACK_INTERVAL = 0.08   # giây giữa 2 lần quét khi chữ đang di chuyển (~12 lần/giây)
 PARTIAL_INTERVAL = 0.3  # chữ đang chạy: dịch tạm (offline) tối đa mỗi bấy lâu một lần
 STABLE_TIME = 0.35      # chữ mới phải giữ nguyên bấy lâu mới dịch (tránh dịch chữ đang chạy)
@@ -223,18 +224,34 @@ TRACK_HOLD = 1.5        # giữ nhịp quét nhanh thêm bấy lâu sau lần cu
 
 
 def _track(b: Block, prev: Block, t: float) -> bool:
-    """Gắn mã cố định của đoạn cũ cho đoạn mới và ước lượng vận tốc. Trả về True nếu đã di chuyển."""
+    """Gắn mã cố định của đoạn cũ cho đoạn mới và ước lượng vận tốc. Trả về True nếu đã di chuyển.
+
+    Mỗi lần quét, vị trí đo được lệch vài pixel dù chữ đứng im (nhất là khi nền phía sau chuyển động).
+    Xê dịch nhỏ như vậy thì giữ nguyên vị trí, cỡ chữ và màu cũ để khung không rung."""
     b.uid, b.t = prev.uid, t
     dt = t - prev.t
     dx, dy = b.bbox[0] - prev.bbox[0], b.bbox[1] - prev.bbox[1]
-    moved = abs(dx) >= 2 or abs(dy) >= 2
+    farthest = max(abs(dx), abs(dy))
+    was_moving = bool(prev.vx or prev.vy)
+    if farthest <= max(6, 0.35 * prev.line_height) and (not was_moving or farthest < STILL_SPEED * dt):
+        b.lines, b.bg, b.fg, b.held = prev.lines, prev.bg, prev.fg, True
+        b.centered, b.column_w = prev.centered, prev.column_w
+        return False
     if 0 < dt < 1.0:
         nvx = dx / dt if abs(dx) >= 2 else 0.0
         nvy = dy / dt if abs(dy) >= 2 else 0.0
         # làm mượt khi vẫn đi cùng hướng; dừng/đổi hướng thì nhận ngay giá trị mới
         b.vx = (prev.vx + nvx) / 2 if nvx * prev.vx > 0 else nvx
         b.vy = (prev.vy + nvy) / 2 if nvy * prev.vy > 0 else nvy
-    return moved
+    return True
+
+
+def _paint(b: Block, img: Image.Image, bbox) -> None:
+    """Lấy màu nền cho khung; khung đang đứng im chỉ đổi màu khi nền khác hẳn (khỏi nhấp nháy)."""
+    bg, fg = sample_colors(img, bbox)
+    if b.held and b.bg and max(abs(int(bg[i:i + 2], 16) - int(b.bg[i:i + 2], 16)) for i in (1, 3, 5)) < 48:
+        return
+    b.bg, b.fg = bg, fg
 
 
 class OcrWorker(threading.Thread):
@@ -345,7 +362,7 @@ class OcrWorker(threading.Thread):
                         if result is not None:
                             blocks, trans = result
                             for b in blocks:
-                                b.bg, b.fg = sample_colors(img, b.bbox)
+                                _paint(b, img, b.bbox)
                             prev_blocks, prev_trans = blocks, trans
                             ms = (time.perf_counter() - t0) * 1000
                             self.app.events.put(("result", blocks, trans, ms, self.translator.status()))
@@ -426,7 +443,7 @@ class OcrWorker(threading.Thread):
         for b in blocks:
             if any(b is n for n in new):  # chỉ lấy lại màu cho đoạn vừa đọc trong vùng chụp
                 bx, by, bw, bh = b.bbox
-                b.bg, b.fg = sample_colors(crop, (bx - cx0, by - cy0, bw, bh))
+                _paint(b, crop, (bx - cx0, by - cy0, bw, bh))
         ms = (time.perf_counter() - t0) * 1000
         self.app.events.put(("result", blocks, trans, ms, self.translator.status()))
         return blocks, trans
@@ -492,6 +509,8 @@ class OcrWorker(threading.Thread):
                 b.uid, b.t = next(_uids), t_cap
         for i, m in carry.items():  # giữ nguyên khung đang hiện (khỏi xoá-vẽ lại)
             blocks[i].uid = prev_blocks[m].uid
+            if _same_text(blocks[i].text, prev_blocks[m].text):  # chữ không đổi thì khung cũng không nhích
+                _track(blocks[i], prev_blocks[m], t_cap)
         if moved:
             self.track_until = time.monotonic() + TRACK_HOLD
 

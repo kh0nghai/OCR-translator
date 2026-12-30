@@ -13,7 +13,8 @@ class FixTextTests(unittest.TestCase):
         self.check([("Research 1oo more to unlock", "Research 100 more to unlock"),
                     ("Research loo more to unlock", "Research 100 more to unlock"),
                     ("Research I more to unlock", "Research 1 more to unlock"),
-                    ("Zoom: 1OO%", "Zoom: 100%"), ("Damage 1O", "Damage 10")])
+                    ("Il summon damage", "11 summon damage"), ("1l summon damage", "11 summon damage"),
+                    ("World War II ends", "World War II ends"), ("Zoom: 1OO%", "Zoom: 100%"), ("Damage 1O", "Damage 10")])
 
     def test_words_glued_together(self):
         self.check([('"Ioversleptagain!"', '"I overslept again!"'),

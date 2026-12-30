@@ -36,6 +36,10 @@ class SeparateLines(unittest.TestCase):
                  ("Material", 72)]
         self.assertEqual(texts(*items), [t for t, _ in items])
 
+    def test_brand_name_starting_with_a_small_letter(self):
+        items = [("Access.", 60), ("tModLoader (27)", 62)]
+        self.assertEqual(texts(*items), [t for t, _ in items])
+
     def test_stat_list(self):
         items = [("+20% Melee Resist", 260), ("-2s Parry Cooldown", 265), ("+Rebuttal Passive", 245)]
         self.assertEqual(texts(*items), [t for t, _ in items])

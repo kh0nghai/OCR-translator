@@ -151,6 +151,7 @@ def fix_text(text: str) -> str:
     text = re.sub(r"(?<![A-Za-z0-9])[1lI][oO]{1,3}(?![A-Za-z0-9])",
                   lambda m: "1" + "0" * (len(m[0]) - 1), text)
     text = re.sub(r"(?<=\d)[oO](?=[\doO%]|\b)", "0", text)
+    text = re.sub(r"(?<![\w'’])(?:Il|lI|ll|1l|l1|I1|1I)(?!\w)", "11", text)  # "Il summon" -> "11 summon"
     text = re.sub(r"\bUl\b", "UI", text)
     text = re.sub(r"(?<![\w'])l(?=\s+[a-z])", "I", text)
     if _frequencies() is None:

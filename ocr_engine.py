@@ -40,6 +40,7 @@ class Block:
     bg: str | None = None  # màu nền lấy mẫu từ ảnh gốc, vd "#1e2a38"
     fg: str | None = None  # màu chữ tương phản với nền
     # Theo dõi chuyển động (để khung dịch bám theo chữ đang di chuyển một cách mượt mà)
+    held: bool = False     # vị trí/cỡ/màu được giữ từ lần quét trước (chữ đứng im)
     uid: int = 0           # mã cố định của đoạn chữ qua các lần quét
     t: float = 0.0         # thời điểm chụp (time.monotonic)
     vx: float = 0.0        # vận tốc ước lượng, px/giây
@@ -432,7 +433,7 @@ def _is_wrapped(prev: Line, cur: Line, column: list[Line], widest: float, is_lis
         return False
     long_line = len(a.split()) >= 4
     full = not _next_word_had_room(prev, cur, widest)
-    if b[0].islower():
+    if b[0].islower() and not any(c.isupper() for c in b.split()[0]):  # "tModLoader" là tên, không phải nối câu
         return long_line or (full and not a[0].islower())
     if a.endswith(",") or a.split()[-1] in _LINKING_WORDS:  # chữ thường: "Autosave On" là trạng thái
         return full

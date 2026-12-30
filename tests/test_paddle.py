@@ -2,6 +2,7 @@
 import asyncio
 import unittest
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from ocr_engine import LineFilter
@@ -66,6 +67,13 @@ class PaddleTests(unittest.TestCase):
             x, y, w, h = find(asyncio.run(OCR.recognize(crop, origin=(left, top))))
             self.assertEqual((x + left, y + top, w, h), full)
         self.assertEqual(OCR.lines_read, before)
+
+    def test_one_digit_changing_over_a_moving_background(self):
+        rng = np.random.default_rng(1)
+        for text in ("Damage dealt: 100", "Damage dealt: 108", "Damage dealt: 106", "Damage dealt: 10"):
+            noise = np.asarray(Image.fromarray(rng.integers(0, 60, (30, 60), np.uint8)).resize(SCREEN, Image.BICUBIC))
+            im = np.clip(np.asarray(screen(text)).astype(int) + noise[:, :, None] - 30, 0, 255).astype(np.uint8)
+            self.assertIn(text, read(Image.fromarray(im)))
 
     def test_text_growing_by_one_character_is_read_again(self):
         for text in ("The old wizard sat", "The old wizard sat u", "The old wizard sat up", "The old wizard sat up."):
