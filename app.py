@@ -24,7 +24,7 @@ import tkinter as tk
 import winreg
 from ctypes import wintypes
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import colorchooser, messagebox, ttk
 
 # Phải bật DPI-aware trước khi tạo Tk để toạ độ Tk khớp với pixel thật của mss.
 try:
@@ -41,7 +41,9 @@ import numpy as np
 import pystray
 from PIL import Image, ImageDraw, ImageTk
 
-from ocr_engine import Block, LineFilter, available_languages, sample_colors, similar_text
+from ocr_engine import (
+    Block, LineFilter, available_languages, color_share, readable, sample_colors, similar_text, text_color,
+)
 from ocr_select import READERS, create_ocr
 from translator import RateLimited, Translator, source_code
 
@@ -61,6 +63,9 @@ TARGET_LANGS = {
 }
 MODES = {"overlay": "Đè lên chữ gốc", "panel": "Khung riêng"}
 ENGINES = {"online": "Online (Google, dự phòng offline)", "offline": "Offline (trên máy)"}
+
+TEXT_COLORS = {"game": "Giống chữ trong game", "bw": "Đen / trắng", "custom": "Tự chọn"}
+DEFAULT_COLORS = {"text_color": "game", "custom_color": "#ffe27a"}
 
 TRANSPARENT = "#ff00fe"
 BOX_BG = "#14181e"
@@ -243,7 +248,8 @@ def _track(b: Block, prev: Block, t: float) -> bool:
     farthest = max(abs(dx), abs(dy))
     was_moving = bool(prev.vx or prev.vy)
     if farthest <= max(6, 0.35 * prev.line_height) and (not was_moving or farthest < STILL_SPEED * dt):
-        b.lines, b.bg, b.fg, b.held = prev.lines, prev.bg, prev.fg, True
+        b.lines, b.bg, b.fg = prev.lines, prev.bg, prev.fg
+        b.ink, b.look, b.ink_share = prev.ink, prev.look, prev.ink_share
         b.centered, b.column_w = prev.centered, prev.column_w
         return False
     if 0 < dt < 1.0:
@@ -271,12 +277,44 @@ def _differs(gray: np.ndarray, before: np.ndarray, ignored) -> bool:
     return cv2.countNonZero(diff) >= 6
 
 
-def _paint(b: Block, img: np.ndarray, bbox) -> None:
-    """Lấy màu nền cho khung; khung đang đứng im chỉ đổi màu khi nền khác hẳn (khỏi nhấp nháy)."""
-    bg, fg = sample_colors(img, bbox)
-    if b.held and b.bg and max(abs(int(bg[i:i + 2], 16) - int(b.bg[i:i + 2], 16)) for i in (1, 3, 5)) < 48:
-        return
-    b.bg, b.fg = bg, fg
+def _far(a: str, b: str, limit: int) -> bool:
+    """Hai màu "#rrggbb" có khác nhau rõ (ít nhất `limit` ở một kênh) không."""
+    return max(abs(int(a[i:i + 2], 16) - int(b[i:i + 2], 16)) for i in (1, 3, 5)) >= limit
+
+
+def _paint(b: Block, img: np.ndarray, origin=(0, 0)) -> bool:
+    """Lấy màu nền và màu chữ của đoạn từ ảnh chụp (góc trái trên ở `origin`). Trả về True nếu màu đổi.
+
+    Đoạn đã có màu chỉ đổi khi khác hẳn, để khung không nhấp nháy vì nền động hay chữ tự sáng tối nhẹ."""
+    ox, oy = origin
+    x, y, w, h = b.bbox
+    x, y = x - ox, y - oy
+    crop = img[max(0, y):max(0, y + h), max(0, x):max(0, x + w)]
+    if not crop.size:
+        return False
+    look = cv2.mean(crop)[:3]
+    if b.bg and b.look and max(abs(p - q) for p, q in zip(look, b.look)) < 4:
+        return False  # trông vẫn như cũ: khỏi tính lại
+    b.look = look
+    bg, fg = sample_colors(img, (x, y, w, h))
+    line = max(b.lines, key=lambda ln: ln.w)
+    box = int(line.x) - ox, int(line.y) - oy, int(line.w), int(line.h)
+    changed = False
+    if not b.bg or _far(bg, b.bg, 48):
+        b.bg, b.fg, changed = bg, fg, True
+    if b.ink and color_share(img, box, b.ink) > 0.6 * b.ink_share:
+        return changed  # chữ vẫn mang màu cũ, chỉ có nền đổi
+    ink = text_color(img, box, bg)
+    if ink and (not b.ink or _far(ink, b.ink, 80)):
+        b.ink, b.ink_share, changed = ink, color_share(img, box, ink), True
+    return changed
+
+
+def _box_colors(b: Block, match_bg: bool, mode: str, custom: str) -> tuple[str, str]:
+    """(màu nền, màu chữ) của khung dịch theo cài đặt."""
+    bg, plain = (b.bg, b.fg) if match_bg and b.bg else (BOX_BG, BOX_FG)
+    color = {"game": b.ink, "custom": custom}.get(mode)
+    return bg, readable(color, bg) if color else plain
 
 
 class OcrWorker(threading.Thread):
@@ -381,10 +419,13 @@ class OcrWorker(threading.Thread):
                         if result is not None:
                             blocks, trans = result
                             for b in blocks:
-                                _paint(b, img, b.bbox)
+                                _paint(b, img)
                             prev_blocks, prev_trans = blocks, trans
                             ms = (time.perf_counter() - t0) * 1000
                             self.app.events.put(("result", blocks, trans, ms, self.translator.status()))
+                        elif sum(_paint(b, img) for b in prev_blocks):  # chữ y nguyên, chỉ đổi màu (rê chuột)
+                            ms = (time.perf_counter() - t0) * 1000
+                            self.app.events.put(("result", prev_blocks, prev_trans, ms, self.translator.status()))
                         # ảnh đổi mà chữ không đổi/không xê dịch -> có thể là nền động
                         noisy = by_diff and result is None
                 except Exception as e:  # mạng lỗi, dịch vụ giới hạn... -> báo, chờ rồi thử lại
@@ -463,8 +504,7 @@ class OcrWorker(threading.Thread):
         blocks, trans = result
         for b in blocks:
             if any(b is n for n in new):  # chỉ lấy lại màu cho đoạn vừa đọc trong vùng chụp
-                bx, by, bw, bh = b.bbox
-                _paint(b, crop, (bx - cx0, by - cy0, bw, bh))
+                _paint(b, crop, (cx0, cy0))
         ms = (time.perf_counter() - t0) * 1000
         self.app.events.put(("result", blocks, trans, ms, self.translator.status()))
         return blocks, trans
@@ -695,7 +735,8 @@ class OverlayWindow:
         return box.tx + box.vx * ahead, box.ty + box.vy * ahead
 
     def show(self, region, blocks: list[Block], trans: list[str], opacity: float,
-             auto_color: bool) -> None:
+             colors) -> None:
+        """`colors(đoạn)` trả về (màu nền, màu chữ) của khung."""
         if region != self.region:
             self.clear()
             self.region = region
@@ -712,7 +753,7 @@ class OverlayWindow:
             if _same_text(b.text, t):
                 continue  # bản dịch y hệt chữ gốc (tên riêng, FPS/ping...) -> khỏi che
             bx, by, bw, bh = b.bbox
-            bg, fg = (b.bg, b.fg) if auto_color and b.bg else (BOX_BG, BOX_FG)
+            bg, fg = colors(b)
             if bg.lower() == TRANSPARENT:
                 bg = "#ff00fd"
             # chỉ tính lại cỡ chữ khi bản dịch/màu đổi hoặc khung đổi cỡ đáng kể
@@ -975,7 +1016,7 @@ class App:
         self.cfg = {
             "region": None, "ocr_lang": "en-US" if "en-US" in self.ocr_langs else self.ocr_langs[0],
             "target": "vi", "mode": "overlay", "interval": 700, "opacity": 1.0,
-            "show_orig": False, "panel_geometry": None, "auto_color": True,
+            "show_orig": False, "panel_geometry": None, "auto_color": True, **DEFAULT_COLORS,
             "ignore_stats": True, "ignore_words": "", "progressive": True, "reader": "auto",
             "close_to_tray": True, "mymemory_email": "", "engine": "online", "offline_unload_minutes": 5,
             "hotkeys": {k: dict(v) for k, v in DEFAULT_HOTKEYS.items()},
@@ -1009,6 +1050,10 @@ class App:
                 self.cfg["region"] = tuple(self.cfg["region"])
             if self.cfg["ocr_lang"] not in self.ocr_langs:
                 self.cfg["ocr_lang"] = self.ocr_langs[0]
+            if self.cfg["text_color"] not in list(TEXT_COLORS):
+                self.cfg["text_color"] = DEFAULT_COLORS["text_color"]
+            if not re.fullmatch("#[0-9a-fA-F]{6}", str(self.cfg["custom_color"])):
+                self.cfg["custom_color"] = DEFAULT_COLORS["custom_color"]
             hk = {k: dict(v) for k, v in DEFAULT_HOTKEYS.items()}
             hk.update({k: v for k, v in (self.cfg.get("hotkeys") or {}).items() if k in hk})
             self.cfg["hotkeys"] = hk
@@ -1104,46 +1149,56 @@ class App:
                         command=lambda: (self._set("auto_color", self.color_var.get()), self._redraw())
                         ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(3, 0))
 
+        ttk.Label(f, text="Màu chữ dịch:").grid(row=9, column=0, sticky="w", pady=3)
+        self.ink_var = tk.StringVar(value=TEXT_COLORS[self.cfg["text_color"]])
+        cb = ttk.Combobox(f, textvariable=self.ink_var, values=list(TEXT_COLORS.values()), state="readonly", width=24)
+        cb.grid(row=9, column=1, sticky="ew")
+        cb.bind("<<ComboboxSelected>>", lambda e: self._set_text_color(
+            next(k for k, v in TEXT_COLORS.items() if v == self.ink_var.get())))
+        self.ink_btn = tk.Button(f, text="Chọn màu...", relief="groove", command=self._pick_color)
+        self.ink_btn.grid(row=9, column=2, sticky="ew", padx=(6, 0))
+        self._set_text_color(self.cfg["text_color"])
+
         self.orig_var = tk.BooleanVar(value=self.cfg["show_orig"])
         ttk.Checkbutton(f, text="Hiện cả chữ gốc (khung riêng)", variable=self.orig_var,
                         command=lambda: (self._set("show_orig", self.orig_var.get()), self._redraw())
-                        ).grid(row=9, column=0, columnspan=3, sticky="w")
+                        ).grid(row=10, column=0, columnspan=3, sticky="w")
 
         self.stats_var = tk.BooleanVar(value=self.cfg["ignore_stats"])
         ttk.Checkbutton(f, text="Bỏ qua thông số FPS / ping / ms / mã số", variable=self.stats_var,
                         command=lambda: self._set("ignore_stats", self.stats_var.get())
-                        ).grid(row=10, column=0, columnspan=3, sticky="w")
-        ttk.Label(f, text="Bỏ qua dòng có:").grid(row=11, column=0, sticky="w", pady=3)
+                        ).grid(row=11, column=0, columnspan=3, sticky="w")
+        ttk.Label(f, text="Bỏ qua dòng có:").grid(row=12, column=0, sticky="w", pady=3)
         self.words_var = tk.StringVar(value=self.cfg["ignore_words"])
         we = ttk.Entry(f, textvariable=self.words_var)
-        we.grid(row=11, column=1, columnspan=2, sticky="ew")
+        we.grid(row=12, column=1, columnspan=2, sticky="ew")
         we.bind("<FocusOut>", lambda e: self._set("ignore_words", self.words_var.get()))
         we.bind("<Return>", lambda e: self._set("ignore_words", self.words_var.get()))
 
         self.prog_var = tk.BooleanVar(value=self.cfg["progressive"])
         ttk.Checkbutton(f, text="Dịch dần khi chữ đang chạy (cần mô hình offline)", variable=self.prog_var,
                         command=lambda: self._set("progressive", self.prog_var.get())
-                        ).grid(row=12, column=0, columnspan=3, sticky="w")
+                        ).grid(row=13, column=0, columnspan=3, sticky="w")
 
-        ttk.Separator(f).grid(row=13, column=0, columnspan=3, sticky="ew", pady=8)
+        ttk.Separator(f).grid(row=14, column=0, columnspan=3, sticky="ew", pady=8)
 
         self.tray_var = tk.BooleanVar(value=self.cfg["close_to_tray"])
         ttk.Checkbutton(f, text="Đóng / thu nhỏ → xuống khay hệ thống", variable=self.tray_var,
                         command=lambda: self._set("close_to_tray", self.tray_var.get())
-                        ).grid(row=14, column=0, columnspan=2, sticky="w")
+                        ).grid(row=15, column=0, columnspan=2, sticky="w")
         ttk.Button(f, text="Phím tắt...", command=lambda: HotkeyDialog(self)).grid(
-            row=14, column=2, rowspan=2, sticky="nsew", padx=(6, 0))
+            row=15, column=2, rowspan=2, sticky="nsew", padx=(6, 0))
 
         self.startup_var = tk.BooleanVar(value=startup_enabled())
         ttk.Checkbutton(f, text="Chạy cùng Windows (ẩn dưới khay)", variable=self.startup_var,
-                        command=self._startup_changed).grid(row=15, column=0, columnspan=2, sticky="w")
+                        command=self._startup_changed).grid(row=16, column=0, columnspan=2, sticky="w")
 
         self.start_btn = ttk.Button(f, command=self.toggle)
-        self.start_btn.grid(row=16, column=0, columnspan=3, sticky="ew", pady=(10, 4))
+        self.start_btn.grid(row=17, column=0, columnspan=3, sticky="ew", pady=(10, 4))
 
         self.status_var = tk.StringVar()
         ttk.Label(f, textvariable=self.status_var, foreground="#555", wraplength=340).grid(
-            row=17, column=0, columnspan=3, sticky="w")
+            row=18, column=0, columnspan=3, sticky="w")
         self._refresh_labels()
 
     def _refresh_labels(self):
@@ -1369,6 +1424,20 @@ class App:
         else:
             self._redraw()
 
+    def _set_text_color(self, mode: str, color: str | None = None):
+        if color:
+            self._set("custom_color", color)
+        self._set("text_color", mode)
+        self.ink_var.set(TEXT_COLORS[mode])
+        custom = self.cfg["custom_color"]
+        self.ink_btn.configure(bg=custom, fg=readable("#000000", custom))
+        self._redraw()
+
+    def _pick_color(self):
+        color = colorchooser.askcolor(self.cfg["custom_color"], parent=self.root, title="Màu chữ dịch")[1]
+        if color:  # None = bấm Huỷ
+            self._set_text_color("custom", color)
+
     def _redraw(self):
         if self.hidden or not self.last_result or not self.worker:
             return
@@ -1376,7 +1445,8 @@ class App:
         cfg = self.cfg
         if cfg["mode"] == "overlay":
             self.panel.hide()
-            self.overlay.show(cfg["region"], blocks, trans, cfg["opacity"], cfg["auto_color"])
+            self.overlay.show(cfg["region"], blocks, trans, cfg["opacity"], lambda b: _box_colors(
+                b, cfg["auto_color"], cfg["text_color"], cfg["custom_color"]))
         else:
             self.overlay.hide()
             self.panel.show(cfg["region"], blocks, trans, cfg["opacity"], cfg["show_orig"])

@@ -1,7 +1,9 @@
 """Khung dịch phải đứng im khi chữ đứng im, và vẫn bám theo khi chữ thật sự di chuyển."""
 import asyncio
+import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -70,6 +72,10 @@ class PartialToFinalTests(unittest.TestCase):
         self.assertEqual(trans, ["Gậy chim sẻ"])
 
 
+if OCR:
+    import ocr_paddle
+
+
 @unittest.skipIf(OCR is None, f"không có GPU phù hợp: {WHY}")
 class MovingBackgroundTests(unittest.TestCase):
     """Tooltip trong suốt, cảnh phía sau trôi liên tục (Terraria)."""
@@ -90,8 +96,13 @@ class MovingBackgroundTests(unittest.TestCase):
         worker._translate_blocks = lambda blks, *a, **k: [b.text for b in blks]
         worker.app = type("App", (), {"cfg": {"progressive": False}})()
         cls.scans, blocks, trans, cls.reads = [], [], [], []
+        # đồng hồ giả: dòng đọc chắc được nghỉ theo giây, máy nhanh hay chậm cũng phải ra cùng kết quả
+        clock = [1000.0]
+        cls.enterClassContext(mock.patch.object(ocr_paddle, "time", SimpleNamespace(
+            monotonic=lambda: clock[0], perf_counter=time.perf_counter, sleep=time.sleep)))
         for i in range(8):
             frame = np.clip(base + drift[:, i * 47:i * 47 + w, None] * 0.22, 0, 255).astype(np.uint8)
+            clock[0] += 0.4
             before = OCR.lines_read
             new = [b for b in asyncio.run(OCR.recognize(np.ascontiguousarray(frame[:, :, ::-1]))) if _has_letters(b.text)]
             cls.reads.append(OCR.lines_read - before)

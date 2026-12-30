@@ -22,7 +22,8 @@ Chọn một vùng màn hình (game, video, PDF, manga...), app tự đọc ch�
 - Cửa sổ của app được loại khỏi ảnh chụp, nên bản dịch đè lên không bị đọc ngược lại.
 - Bỏ qua lỗi OCR vặt (vd `traveler` ↔ `traveIer`, `Game` ↔ `Garne`): không dịch lại, không vẽ lại. Số phải khớp hệt (`HP 100` → `HP 99` vẫn cập nhật).
 - Chữ gốc di chuyển (cuộn, nhân vật đi, camera lia…) thì khung dịch trượt mượt theo (60 khung/giây, có đoán trước theo vận tốc); lúc đó app tạm quét nhanh ~12 lần/giây, chữ dừng thì về nhịp thường.
-- Bản dịch tự thu nhỏ font cho vừa khung chữ gốc và dùng màu nền lấy từ chỗ đang che (chữ đen/trắng tự chọn cho dễ đọc).
+- Bản dịch tự thu nhỏ font cho vừa khung chữ gốc và dùng màu nền lấy từ chỗ đang che.
+- **Màu chữ dịch** giống màu chữ trong game (tên vật phẩm, dòng cảnh báo, mục menu đang chọn…), kể cả chữ có viền; màu quá chìm so với nền thì được làm sáng/tối thêm cho dễ đọc. Đổi ở ô "Màu chữ dịch": giống game / đen–trắng / tự chọn. Mỗi khung dịch chỉ có một màu.
 - Icon khay hệ thống (đóng/thu nhỏ → xuống khay), đổi phím tắt trong app, tuỳ chọn chạy cùng Windows. Chỉ chạy 1 bản cùng lúc.
 
 ## Chạy

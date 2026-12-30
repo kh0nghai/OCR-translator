@@ -44,7 +44,8 @@ class CountingReader:
         pass
 
 
-class IdleTests(unittest.TestCase):
+class ScanCase(unittest.TestCase):
+    """Chạy vòng quét thật với màn hình giả và bộ đọc giả."""
     def setUp(self):
         self.reader, self.screen = CountingReader(), FakeScreen()
         self.real = app.mss, app.create_ocr
@@ -63,6 +64,8 @@ class IdleTests(unittest.TestCase):
         self.worker.join()
         app.mss, app.create_ocr = self.real
 
+
+class IdleTests(ScanCase):
     def test_frozen_screen_is_read_once_and_a_change_is_still_noticed(self):
         time.sleep(3)
         self.assertEqual(self.reader.scans, 1)
@@ -105,9 +108,9 @@ class OverlayTests(unittest.TestCase):
             root.withdraw()
             overlay = app.OverlayWindow(root)
             line = Block([Line("Finch Staff", 5, 5, 100, 20, [20])])
-            overlay.show((0, 0, W, H), [line], ["Gậy"], 1.0, True)
+            overlay.show((0, 0, W, H), [line], ["Gậy"], 1.0, lambda b: ("#000000", "#ffffff"))
             self.assertEqual(overlay.win.state(), "normal")
-            overlay.show((0, 0, W, H), [], [], 1.0, True)
+            overlay.show((0, 0, W, H), [], [], 1.0, None)
             self.assertEqual(overlay.win.state(), "withdrawn")
         finally:
             root.destroy()

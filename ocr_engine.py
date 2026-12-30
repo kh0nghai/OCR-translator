@@ -40,9 +40,11 @@ class Block:
     column_w: int = 0      # bề ngang cột chữ chứa khung này (tooltip, menu); 0 = không rõ
     centered: bool = False # các dòng trong cột căn giữa
     bg: str | None = None  # màu nền lấy mẫu từ ảnh gốc, vd "#1e2a38"
-    fg: str | None = None  # màu chữ tương phản với nền
+    fg: str | None = None  # đen/trắng, tương phản với nền
+    ink: str | None = None # màu chữ thật trong game; None = không chắc
+    look: tuple | None = None  # màu trung bình của khung lúc lấy màu, để biết khi nào cần lấy lại
+    ink_share: float = 0.0  # phần diện tích dòng chữ mang màu `ink` lúc lấy màu
     # Theo dõi chuyển động (để khung dịch bám theo chữ đang di chuyển một cách mượt mà)
-    held: bool = False     # vị trí/cỡ/màu được giữ từ lần quét trước (chữ đứng im)
     uid: int = 0           # mã cố định của đoạn chữ qua các lần quét
     t: float = 0.0         # thời điểm chụp (time.monotonic)
     vx: float = 0.0        # vận tốc ước lượng, px/giây
@@ -398,6 +400,80 @@ def sample_colors(bgr: np.ndarray, bbox: tuple[int, int, int, int]) -> tuple[str
     r, g, b = q.getpalette()[idx * 3: idx * 3 + 3]
     lum = 0.299 * r + 0.587 * g + 0.114 * b
     return f"#{r:02x}{g:02x}{b:02x}", ("#000000" if lum > 140 else "#ffffff")
+
+
+def _bgr(color: str) -> tuple[int, int, int]:
+    return int(color[5:7], 16), int(color[3:5], 16), int(color[1:3], 16)
+
+
+def text_color(bgr: np.ndarray, bbox: tuple[int, int, int, int], bg: str) -> str | None:
+    """Màu chữ thật của một dòng trên nền `bg`; None khi không chắc.
+
+    Chữ game hay có viền khác màu. Viền nằm ngoài, ruột chữ nằm trong, nên trong các nhóm màu khác nền
+    thì nhóm nằm sâu nhất trong nét là màu chữ."""
+    x, y, w, h = bbox
+    crop = bgr[max(0, y):max(0, y + h), max(0, x):max(0, x + min(w, 12 * h))]  # chục chữ cái là đủ
+    if not crop.size:
+        return None
+    diff = cv2.absdiff(crop, np.full_like(crop, _bgr(bg))).max(axis=2)
+    mask = cv2.threshold(diff, 40, 255, cv2.THRESH_BINARY)[1]
+    if not 12 <= cv2.countNonZero(mask) <= 0.8 * mask.size:  # không thấy chữ, hoặc nền là cảnh lộn xộn
+        return None
+    depth = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
+    inside = mask > 0
+    pixels, depth, diff = crop[inside], depth[inside], diff[inside]
+    step = len(pixels) // 1500 + 1
+    pixels, depth, diff = pixels[::step].astype(np.float32), depth[::step], diff[::step]
+    # khởi tạo theo độ sáng (không ngẫu nhiên) để cùng một ảnh luôn ra cùng một màu
+    order = np.argsort(pixels.sum(axis=1), kind="stable")
+    group = np.empty((len(pixels), 1), np.int32)
+    group[order, 0] = np.arange(len(pixels)) * 3 // len(pixels)
+    _, group, centers = cv2.kmeans(pixels, 3, group, (cv2.TERM_CRITERIA_MAX_ITER, 8, 0), 1,
+                                   cv2.KMEANS_USE_INITIAL_LABELS)
+    group = group[:, 0]
+    best, top = 0, -1.0
+    for k in range(3):
+        mine = group == k
+        if mine.mean() < 0.08:  # vài điểm lạc
+            continue
+        score = depth[mine].mean() + diff[mine].mean() / 255
+        if score > top:
+            best, top = k, score
+    # mép nét bị nhoè lẫn màu nền hoặc màu viền: lấy nửa số điểm khác các màu đó nhất
+    pixels = pixels[group == best]
+    centers[best] = _bgr(bg)
+    pure = np.abs(pixels[:, None] - centers).sum(axis=2).min(axis=1)
+    core = pixels[pure >= np.median(pure)]
+    b, g, r = np.median(core, axis=0).astype(int)
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def color_share(bgr: np.ndarray, bbox: tuple[int, int, int, int], color: str) -> float:
+    """Phần diện tích trong khung có màu gần với `color` (0..1)."""
+    x, y, w, h = bbox
+    crop = bgr[max(0, y):max(0, y + h), max(0, x):max(0, x + w)]
+    if not crop.size:
+        return 0.0
+    near = cv2.inRange(crop, *(np.clip(np.add(_bgr(color), d), 0, 255).astype(np.uint8) for d in (-48, 48)))
+    return cv2.countNonZero(near) / near.size
+
+
+def _luminance(color: str) -> float:
+    b, g, r = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in (v / 255 for v in _bgr(color)))
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def readable(color: str, bg: str) -> str:
+    """Pha `color` dần về trắng (hoặc đen, nếu nền sáng) tới khi đủ tương phản với nền."""
+    back = _luminance(bg) + 0.05
+    goal = 255 if 1.05 / back > back / 0.05 else 0
+    b, g, r = _bgr(color)
+    for i in range(11):
+        mixed = "#%02x%02x%02x" % tuple(round(c + (goal - c) * i / 10) for c in (r, g, b))
+        lum = _luminance(mixed) + 0.05
+        if max(lum, back) / min(lum, back) >= 4.5:
+            break
+    return mixed
 
 
 def _line_em(ln: Line) -> float:
