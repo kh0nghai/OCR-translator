@@ -406,7 +406,7 @@ class OcrWorker(threading.Thread):
         t_cap = time.monotonic()
         crop = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
         keep_skipped = ocr.skipped  # vùng các dòng bị lọc là của ảnh toàn vùng -> giữ nguyên
-        new = loop.run_until_complete(ocr.recognize(crop, line_filter))
+        new = loop.run_until_complete(ocr.recognize(crop, line_filter, origin=(cx0, cy0)))
         ocr.skipped = keep_skipped
         new = [b for b in new if len(b.text.strip()) > 1 and _has_letters(b.text)]
         for b in new:
@@ -613,14 +613,15 @@ class OverlayWindow:
                 below = min(below, oy - y - 3)
         return max(right, bw), max(below, bh)
 
-    def _fit_text(self, item, text_x, bw, bh, em, free_w, free_h, single_line, column_w=0) -> None:
+    def _fit_text(self, item, text_x, bw, bh, em, free_w, free_h, single_line, column_w=0,
+                  centered=False) -> None:
         """Giữ cỡ chữ ngang chữ gốc; khung được nới vào chỗ trống trước (rộng thêm, cao thêm
         khoảng 1 dòng nhưng không lấn sang chữ khác), chỉ khi vẫn tràn mới thu nhỏ dần chữ
         (tối thiểu 70% cỡ gốc)."""
         c = self.canvas
         if single_line and column_w:
             # một dòng trong tooltip/menu: rộng tối đa bằng dòng dài nhất của cột, để không tràn ra ngoài
-            widths = [bw, max(bw, min(free_w, column_w))]
+            widths = [bw, max(bw, column_w if centered else min(free_w, column_w))]
             max_h = max(bh * 1.2, min(free_h, bh + em * 0.5))
         elif single_line:
             # nhãn 1 dòng (Passive, Rebuke…): được kéo rộng nếu bên cạnh còn chỗ trống
@@ -648,8 +649,11 @@ class OverlayWindow:
         em = max(10, min(96, round(b.font_px)))  # cỡ chữ ngang chữ gốc
         free_w, free_h = self._free_space(bx, by, bw, bh, others, self.region)
         item = c.create_text(x + 2, y, text=text, anchor="nw", fill=fg)
-        self._fit_text(item, x + 2, bw - 4, bh, em, free_w - 4, free_h, len(b.lines) == 1, b.column_w)
+        self._fit_text(item, x + 2, bw - 4, bh, em, free_w - 4, free_h, len(b.lines) == 1, b.column_w, b.centered)
         x0, y0, x1, y1 = c.bbox(item)
+        if b.centered:  # menu căn giữa: bản dịch cũng nằm giữa dòng gốc
+            c.move(item, bw / 2 - (x1 - x0) / 2 - 2, 0)
+            x0, y0, x1, y1 = c.bbox(item)
         rect = c.create_rectangle(min(x, x0) - 3, min(y, y0) - 2, max(x + bw, x1) + 3, max(y + bh, y1) + 2,
                                   fill=bg, outline="")
         c.tag_lower(rect, item)

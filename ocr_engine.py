@@ -36,6 +36,7 @@ class Block:
     """Một đoạn chữ gồm nhiều dòng liền nhau (dịch cả đoạn cho đúng ngữ cảnh)."""
     lines: list[Line]
     column_w: int = 0      # bề ngang cột chữ chứa khung này (tooltip, menu); 0 = không rõ
+    centered: bool = False # các dòng trong cột căn giữa
     bg: str | None = None  # màu nền lấy mẫu từ ảnh gốc, vd "#1e2a38"
     fg: str | None = None  # màu chữ tương phản với nền
     # Theo dõi chuyển động (để khung dịch bám theo chữ đang di chuyển một cách mượt mà)
@@ -277,7 +278,8 @@ class WindowsOcr:
                              and not any(_overlap(ln, have) for have in lines)]
         return lines
 
-    async def recognize(self, img: Image.Image, ignore: "LineFilter | None" = None) -> list[Block]:
+    async def recognize(self, img: Image.Image, ignore: "LineFilter | None" = None,
+                        origin: tuple[int, int] = (0, 0)) -> list[Block]:
         # Windows OCR đọc chữ nhỏ kém -> phóng to ảnh nhỏ cho chính xác hơn. Ảnh lớn thì giữ nguyên:
         # đo trên ảnh game thật, phóng to toàn màn hình chậm gấp đôi mà không đúng hơn.
         scale = 2.0 if img.height < 700 and img.width < 1600 else 1.0
@@ -477,8 +479,13 @@ def group_lines(lines: list[Line]) -> list[Block]:
             else:
                 here.append(Block([cur]))
         if len(col) >= 3:
-            right = max(ln.x + ln.w for ln in col)
+            left, right = min(ln.x for ln in col), max(ln.x + ln.w for ln in col)
+            middles = [ln.x + ln.w / 2 for ln in col]
+            starts = [ln.x for ln in col]
+            centered = max(middles) - min(middles) <= 12 and max(starts) - min(starts) > 12
             for b in here:
-                b.column_w = int(right - b.bbox[0])
+                b.centered = centered
+                if centered or b.bbox[0] - left <= 12:  # dòng lệch hẳn (tiêu đề) thì không tính vào cột
+                    b.column_w = int(right - (left if centered else b.bbox[0]))
         blocks += here
     return blocks

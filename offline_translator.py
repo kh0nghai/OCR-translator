@@ -206,17 +206,17 @@ def clean_short_output(out: str, src: str) -> str:
     "Settings" -> "Cài đặt Cài đặt"  => "Cài đặt"
     "Options"  -> "Tùy chọn Options" => "Tùy chọn"
     """
-    words = out.split()
-    n = len(words)
-    if n >= 2 and n % 2 == 0 and words[: n // 2] == words[n // 2:]:
-        out = " ".join(words[: n // 2])
     s = src.strip()
-    if s and len(s.split()) <= 3 and out.lower() != s.lower():
-        i = out.lower().find(s.lower())
-        if i != -1:
-            rest = (out[:i] + out[i + len(s):]).strip()
-            if rest:
-                out = " ".join(rest.split())
+    if not s or len(s.split()) > 3:
+        return out
+    rest = " ".join(re.sub(rf"(?<!\w){re.escape(s)}(?!\w)", " ", out, flags=re.IGNORECASE).split())
+    if rest:  # còn bản dịch thật -> bỏ phần tiếng Anh chép lại; không thì cả câu là tên riêng
+        out = rest
+    words = out.split()
+    low = [w.lower() for w in words]
+    for size in range(1, len(words) // 2 + 1):
+        if len(words) % size == 0 and low == low[:size] * (len(words) // size):
+            return " ".join(words[:size])
     return out
 
 

@@ -5,7 +5,7 @@ import unittest
 from PIL import Image, ImageDraw, ImageFont
 
 from ocr_engine import LineFilter
-from tests.corpus import IMAGES, SCREEN, cases
+from tests.corpus import IMAGES, SCREEN, cases, text_box
 from tests.fake_ui import inventory
 
 try:
@@ -54,6 +54,22 @@ class PaddleTests(unittest.TestCase):
         before = OCR.lines_read
         self.assertEqual(read(img), ["Welcome back, traveler"])
         self.assertEqual(OCR.lines_read, before)
+
+    def test_still_text_keeps_its_exact_place_between_full_and_partial_scans(self):
+        im = Image.open(IMAGES / "terraria_rope.png").convert("RGB")
+        im.paste(text_box("Follow the merchant", width=230, bg="#402050"), (900, 700))
+        find = lambda blocks: next(b.bbox for b in blocks if "merchant" in b.text)
+        full = find(asyncio.run(OCR.recognize(im)))
+        before = OCR.lines_read
+        for left, top in ((860, 680), (871, 663), (905, 700)):
+            crop = im.crop((left, top, left + 350, top + 120))
+            x, y, w, h = find(asyncio.run(OCR.recognize(crop, origin=(left, top))))
+            self.assertEqual((x + left, y + top, w, h), full)
+        self.assertEqual(OCR.lines_read, before)
+
+    def test_text_growing_by_one_character_is_read_again(self):
+        for text in ("The old wizard sat", "The old wizard sat u", "The old wizard sat up", "The old wizard sat up."):
+            self.assertEqual(read(screen(text)), [text])
 
     def test_small_labels_on_full_screen(self):
         im = Image.open(IMAGES / "terraria_rope.png").convert("RGB")  # cảnh game thật

@@ -18,17 +18,20 @@ from text_fix import fix_text
 
 # GPU phải chuẩn bị lại (~0,3 s) mỗi khi gặp cỡ ảnh lạ -> chỉ dùng vài cỡ cố định, thiếu thì đệm thêm.
 DET_WIDTHS, DET_HEIGHTS = (320, 640, 960), (160, 320, 544, 960)
-REC_WIDTHS, REC_HEIGHT, REC_BATCH = (320, 640, 1280, 1920), 48, 4  # khuôn rộng để câu dài không bị ép mất khoảng trắng
+REC_HEIGHT, REC_WIDTHS = 48, (320, 640, 1280, 1920)  # đủ rộng để câu dài không bị ép mất khoảng trắng
+REC_BATCH = {320: 4, 640: 2, 1280: 1, 1920: 1}  # dòng dài đọc từng dòng: đỡ ~500 MB bộ nhớ GPU
 MIN_SCORE = 0.6
 CACHE_SIZE = 400
+MARGIN = 12  # px
 
 
 class _Seen:
-    """Một dòng đã đọc: ảnh thu nhỏ của nó và chữ đọc được."""
-    __slots__ = ("thumb", "text", "score")
+    """Một dòng đã đọc: ảnh của nó, chữ đọc được và chỗ thấy lần cuối (toạ độ trên cả vùng quét)."""
+    __slots__ = ("thumb", "text", "score", "box", "around")
 
     def __init__(self, thumb, text, score):
         self.thumb, self.text, self.score = thumb, text, score
+        self.box = self.around = None
 
 
 def _bucket(value: float, sizes: tuple[int, ...]) -> int:
@@ -39,6 +42,14 @@ def _thumb(crop: np.ndarray) -> np.ndarray:
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     w = max(4, round(crop.shape[1] * 16 / crop.shape[0]))
     return cv2.resize(gray, (w, 16), interpolation=cv2.INTER_AREA).astype(np.int16)
+
+
+def _around(gray: np.ndarray, box) -> np.ndarray | None:
+    """Ảnh xám của khung kèm viền xung quanh (có viền thì chữ dài thêm một ký tự cũng lộ ra)."""
+    x0, y0, x1, y1 = box[0] - MARGIN, box[1] - MARGIN, box[2] + MARGIN, box[3] + MARGIN
+    if x0 < 0 or y0 < 0 or x1 > gray.shape[1] or y1 > gray.shape[0]:
+        return None
+    return gray[y0:y1, x0:x1]
 
 
 def _same_picture(a: np.ndarray, b: np.ndarray) -> bool:
@@ -78,7 +89,7 @@ class PaddleOcr:
             "EngineConfig.onnxruntime.use_dml": True,
             "Det.limit_type": "max", "Det.limit_side_len": 4096,  # tự co ảnh ở _find_lines
             "Det.box_thresh": 0.3,  # chữ mảnh có điểm khung thấp; khung rác bị chặn ở điểm đọc chữ
-            "Rec.rec_batch_num": REC_BATCH,
+            "Rec.rec_batch_num": max(REC_BATCH.values()),
         })
         self._det, self._rec = engine._load_det_model(), engine._load_rec_model()
         providers = self._det.session.session.get_providers()
@@ -131,9 +142,10 @@ class PaddleOcr:
         for i, c in enumerate(crops):
             groups.setdefault(_bucket(c.shape[1] * REC_HEIGHT / c.shape[0], REC_WIDTHS), []).append(i)
         for width, idx in groups.items():
-            for k in range(0, len(idx), REC_BATCH):
-                part = idx[k:k + REC_BATCH]
-                batch = [np.full((REC_HEIGHT, width, 3), 127, np.uint8) for _ in range(REC_BATCH)]
+            size = REC_BATCH[width]
+            for k in range(0, len(idx), size):
+                part = idx[k:k + size]
+                batch = [np.full((REC_HEIGHT, width, 3), 127, np.uint8) for _ in range(size)]
                 for page, i in zip(batch, part):
                     c = crops[i]
                     cw = min(width, max(1, round(c.shape[1] * REC_HEIGHT / c.shape[0])))
@@ -144,16 +156,44 @@ class PaddleOcr:
         self.lines_read += len(crops)
         return out
 
-    async def recognize(self, img: Image.Image, ignore: LineFilter | None = None) -> list[Block]:
-        bgr = np.asarray(img.convert("RGB"))[:, :, ::-1]
-        boxes = self._find_lines(np.ascontiguousarray(bgr))
+    def _still_there(self, gray: np.ndarray, box, origin) -> _Seen | None:
+        """Dòng cũ ở đúng chỗ này mà hình vẫn y nguyên -> giữ cả chữ lẫn vị trí cũ (khung khỏi rung)."""
+        ox, oy = origin
+        for s in reversed(self._seen):
+            if s.around is None:
+                continue
+            old = (s.box[0] - ox, s.box[1] - oy, s.box[2] - ox, s.box[3] - oy)
+            if max(abs(a - b) for a, b in zip(old, box)) > MARGIN:
+                continue
+            now = _around(gray, old)
+            if now is not None and cv2.blur(cv2.absdiff(now, s.around), (5, 5)).max() < 10:
+                return s
+        return None
+
+    async def recognize(self, img: Image.Image, ignore: LineFilter | None = None,
+                        origin: tuple[int, int] = (0, 0)) -> list[Block]:
+        """origin: góc trên trái của img trong cả vùng quét (khi chỉ quét một phần)."""
+        bgr = np.ascontiguousarray(np.asarray(img.convert("RGB"))[:, :, ::-1])
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        ox, oy = origin
+        boxes = self._find_lines(bgr)
+        known: list[_Seen | None] = [self._still_there(gray, b, origin) for b in boxes]
+        boxes = [b if k is None else (k.box[0] - ox, k.box[1] - oy, k.box[2] - ox, k.box[3] - oy)
+                 for b, k in zip(boxes, known)]
         crops = [np.ascontiguousarray(bgr[y0:y1, x0:x1]) for x0, y0, x1, y1 in boxes]
-        thumbs = [_thumb(c) for c in crops]
-        known = [next((s for s in self._seen if _same_picture(s.thumb, t)), None) for t in thumbs]
+        thumbs = [None if k else _thumb(c) for c, k in zip(crops, known)]
+        for i, t in enumerate(thumbs):
+            if t is not None:
+                known[i] = next((s for s in self._seen if _same_picture(s.thumb, t)), None)
         new = [i for i, k in enumerate(known) if k is None]
         for i, (text, score) in zip(new, self._read_lines([crops[i] for i in new]) if new else []):
             known[i] = _Seen(thumbs[i], text, score)
             self._seen.append(known[i])
+        for i, (box, k) in enumerate(zip(boxes, known)):
+            if thumbs[i] is not None:  # dòng mới hoặc vừa đổi chỗ
+                around = _around(gray, box)
+                k.box = (box[0] + ox, box[1] + oy, box[2] + ox, box[3] + oy)
+                k.around = None if around is None else around.copy()
         # giữ những dòng đang thấy ở cuối danh sách, bỏ bớt dòng cũ nhất
         used = {id(k) for k in known}
         self._seen = ([s for s in self._seen if id(s) not in used] + [s for s in self._seen if id(s) in used])[-CACHE_SIZE:]

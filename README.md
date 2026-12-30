@@ -2,7 +2,8 @@
 
 Chọn một vùng màn hình (game, video, PDF, manga...), app tự đọc chữ liên tục và hiện bản dịch trực tiếp.
 
-- **OCR**: engine có sẵn của Windows (offline, nhanh). Thêm ngôn ngữ OCR: Settings › Time & language › Language & region › thêm ngôn ngữ.
+- **Bộ đọc chữ**: PP-OCRv6 chạy trên GPU (DirectML, offline), đọc tốt font game. Mục "Bộ đọc chữ" có 3 lựa chọn: Tự động, GPU, Windows. Máy không có GPU phù hợp hoặc GPU quá chậm thì app tự dùng OCR có sẵn của Windows. Tốn thêm khoảng 400 MB bộ nhớ GPU khi đang dịch.
+- **Mỗi dòng dịch riêng** (menu, tooltip); chỉ nối các dòng khi có dấu hiệu rõ là câu bị ngắt giữa chừng.
 - **Dịch**: Google Translate miễn phí (cần mạng, không cần API key). Nếu Google báo **lỗi 429** (gọi quá nhiều), app tạm nghỉ Google (1, 2, 4… phút) và tự chuyển sang **MyMemory** (~5.000 ký tự/ngày; điền email vào `"mymemory_email"` trong `config.json` để được ~50.000 ký tự/ngày).
 - **Dịch offline**: chọn "Dịch bằng: Offline (trên máy)". App tự chọn mô hình theo cặp ngôn ngữ (chạy CPU qua CTranslate2):
   - **QuickMT en→vi** (~200 MB, RAM ~250 MB, ~30–70 ms/câu) cho Anh→Việt. Giấy phép CC-BY-4.0.
@@ -15,7 +16,6 @@ Chọn một vùng màn hình (game, video, PDF, manga...), app tự đọc ch�
 - Câu chỉ khác nhau ở con số ("absorb 75 damage" / "absorb 100 damage") dùng lại bản dịch và thay số mới, không tốn thêm lượt dịch. Đoạn chỉ có số/ký hiệu, hoặc bản dịch giống hệt chữ gốc, thì không che lên.
 - **Bỏ qua thông số** (bật sẵn, ô "Bỏ qua thông số FPS / ping / ms / mã số"): các dòng như `FPS 60`, `ping 46ms`, `loss 0/0`, `choke 0/0`, dòng toàn số/mã không bị dịch, không bị che, và số nhảy ở đó cũng không làm app quét lại. Chữ "PING" đứng riêng (phím trong game) vẫn được dịch. Ô "Bỏ qua dòng có" để tự thêm từ khoá, cách nhau dấu phẩy (vd `Kills, Accuracy`).
 - **Font viết tay/pixel** (Terraria…): sửa lỗi OCR vặt bằng từ điển tiếng Anh offline (`dupli cation` → `duplication`, `V-esearch` → `Research`), không đụng vào tên riêng. Xem `text_fix.py`.
-- **Tooltip nhiều dòng ngắn** được dịch từng dòng: nếu từ đầu của dòng sau vẫn vừa chỗ ở cuối dòng trước thì coi là game chủ ý xuống dòng.
 - **Dịch dần khi chữ đang chạy** (bật sẵn, cần mô hình offline): game hiện chữ từng ký tự (visual novel…) thì bản dịch tạm hiện ngay trong lúc chữ chạy và cập nhật theo, khi chữ chạy xong mới dịch bản chính thức thay thế.
 - **Chữ trắng có viền trên nền sáng/hoa văn** (hộp thoại visual novel): nếu lần đọc đầu bị hoa văn nền làm rối (chấm bi bị đọc thành `oooo`), app đọc thêm một lượt trên ảnh chỉ giữ chữ trắng. Lượt này tự tắt khi không giúp ích, nên không tốn CPU ở game khác.
 - Cửa sổ của app được loại khỏi ảnh chụp, nên bản dịch đè lên không bị đọc ngược lại.

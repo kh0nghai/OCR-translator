@@ -65,5 +65,29 @@ class WrappedText(unittest.TestCase):
         self.assertEqual(texts(*rows, center=True), ["100", "Barrier HP", "+4 Barrier HP per Boon"])
 
 
+class ColumnTests(unittest.TestCase):
+    ROWS = [("Volume", 62), ("Music: 100%", 110), ("Ambient: 100%", 128)]
+
+    def blocks(self, center):
+        wide = max(w for _, w in self.ROWS)
+        return group_lines([Line(t, 100 + ((wide - w) / 2 if center else 0), i * 25, w, 16)
+                            for i, (t, w) in enumerate(self.ROWS)])
+
+    def test_centered_column_offers_its_full_width(self):
+        for b in self.blocks(center=True):
+            self.assertTrue(b.centered)
+            self.assertEqual(b.column_w, 128)
+
+    def test_heading_that_sticks_out_does_not_belong_to_the_column(self):
+        lines = [Line("Volume", 200, 0, 62, 16)] + [
+            Line(t, 100, i * 25, w, 16) for i, (t, w) in enumerate((("Music: 100%", 110), ("Sound: 100%", 112)), 1)]
+        self.assertEqual([b.column_w for b in group_lines(lines)], [0, 162, 162])
+
+    def test_left_aligned_column(self):
+        for b in self.blocks(center=False):
+            self.assertFalse(b.centered)
+            self.assertEqual(b.column_w, 128)
+
+
 if __name__ == "__main__":
     unittest.main()
