@@ -1,9 +1,12 @@
 """Cửa sổ chính: bấm chuột và gõ phím thật lên cửa sổ, xem app nhận được gì."""
+import gc
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+
+from PIL import ImageTk
 
 import app
 import window
@@ -42,10 +45,16 @@ class WindowCase(unittest.TestCase):
     def open(self, **cfg):
         self.app = FakeApp(**cfg)
         self.root = app.tk.Tk()
-        self.addCleanup(self.root.destroy)
+        self.addCleanup(self.close)
         self.win = window.MainWindow(self.root, self.app, app._box_colors)
         self.root.update()
         return self.win
+
+    def close(self):
+        """Dọn ảnh của cửa sổ ngay tại đây: để luồng quét của test khác dọn thì tkinter treo."""
+        self.root.destroy()
+        self.root = self.win = None
+        gc.collect()
 
     def spot(self, label):
         c = next((c for c in self.win.controls if c.label == label), None)
@@ -222,6 +231,24 @@ class LayoutTests(WindowCase):
             self.root.update()
             self.check(f"100% {tab}")
 
+    def test_old_images_are_freed_at_once(self):
+        """Ảnh cũ mà phải chờ bộ dọn rác thì có thể bị huỷ ở luồng quét và làm app treo."""
+        self.open()
+        gc.collect()
+        gc.disable()
+        self.addCleanup(gc.enable)
+        for theme in ("light", "dark"):
+            self.app.cfg["theme"] = theme
+            for tab in window.TABS:
+                self.click(tab)
+            for value in (0.4, 0.7, 1.0):
+                self.app.cfg["opacity"] = value
+                self.click("Hiển thị")
+        self.win.shapes.clear()
+        self.win.draw()
+        alive = sum(isinstance(o, ImageTk.PhotoImage) for o in gc.get_objects())
+        self.assertEqual(alive, len(self.win.shapes) + 1)  # +1: cảnh xem thử
+
     def test_hidden_window_draws_nothing(self):
         self.open()
         self.root.withdraw()
@@ -260,6 +287,8 @@ class AppTests(unittest.TestCase):
             self.assertEqual(a.window.theme, "light")
         finally:
             a.quit()
+            a = None
+            gc.collect()
         saved = json.loads(app.CONFIG_PATH.read_text(encoding="utf-8"))
         self.assertEqual((saved["target"], saved["theme"], saved["interval"], saved["opacity"]), ("ja", "light", 400, 0.4))
 
