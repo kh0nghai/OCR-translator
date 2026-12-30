@@ -5,11 +5,12 @@ import unittest
 from PIL import Image, ImageDraw, ImageFont
 
 from ocr_engine import LineFilter, WindowsOcr, _is_junk_word
+from tests.corpus import bgr
 from tests.fake_ui import inventory
 
 
 def read(img):
-    blocks = asyncio.run(WindowsOcr("en-US").recognize(img, LineFilter()))
+    blocks = asyncio.run(WindowsOcr("en-US").recognize(bgr(img), LineFilter()))
     return [ln.text for b in blocks for ln in b.lines if sum(c.isalpha() for c in ln.text) >= 2]
 
 

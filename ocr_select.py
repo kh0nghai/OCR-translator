@@ -22,7 +22,6 @@ def create_ocr(lang_tag: str, choice: str):
     except Exception as e:  # thiếu gói, không có DirectML, hết bộ nhớ GPU...
         return WindowsOcr(lang_tag), f"Không dùng được GPU nên đọc chữ bằng Windows ({e})"
     if choice == "auto" and ocr.startup_ms > TOO_SLOW_MS:
-        if hasattr(ocr, "close"):
-            ocr.close()
+        ocr.close()
         return WindowsOcr(lang_tag), "GPU quá chậm nên đọc chữ bằng Windows"
     return ocr, ""

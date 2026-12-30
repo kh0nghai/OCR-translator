@@ -14,6 +14,7 @@ import copy
 import ctypes
 import itertools
 import json
+import os
 import queue
 import re
 import sys
@@ -31,9 +32,14 @@ try:
 except Exception:
     ctypes.windll.user32.SetProcessDPIAware()
 
+# numpy mặc định giữ sẵn bộ đệm tính toán cho mọi nhân CPU (~230 MB) mà app không dùng tới.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import cv2
 import mss
+import numpy as np
 import pystray
-from PIL import Image, ImageChops, ImageDraw, ImageStat, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 from ocr_engine import Block, LineFilter, available_languages, sample_colors, similar_text
 from ocr_select import READERS, create_ocr
@@ -213,10 +219,13 @@ def _same_text(a: str, b: str) -> bool:
 def _digit_key(text: str) -> str:
     """Bỏ các con số để nhận ra bộ đếm đang chạy: 'FPS 60 ping 46ms' ~ 'FPS 61 ping 47ms'."""
     return re.sub(r"\d+", "#", " ".join(text.lower().split()))
+
+
 STILL_SPEED = 60        # px/giây: chậm hơn mức này thì coi như đã dừng
 TRACK_INTERVAL = 0.08   # giây giữa 2 lần quét khi chữ đang di chuyển (~12 lần/giây)
 PARTIAL_INTERVAL = 0.3  # chữ đang chạy: dịch tạm (offline) tối đa mỗi bấy lâu một lần
 STABLE_TIME = 0.35      # chữ mới phải giữ nguyên bấy lâu mới dịch (tránh dịch chữ đang chạy)
+SCAN_GAP = STABLE_TIME + 0.03  # quét dày hơn mức này cũng chưa dịch được gì thêm (trừ khi đang bám chữ chạy)
 IDLE_WATCH = 0.25       # màn hình đứng yên > 3 s: giãn nhịp so ảnh (chụp màn hình tốn ~20 ms/lần)
 FULL_EVERY = 0.6        # khi đang bám chữ di chuyển: cứ bấy lâu mới đọc lại TOÀN vùng một lần
 WATCH_INTERVAL = 0.12   # giây giữa 2 lần so ảnh khi đang hiện bản dịch
@@ -246,7 +255,23 @@ def _track(b: Block, prev: Block, t: float) -> bool:
     return True
 
 
-def _paint(b: Block, img: Image.Image, bbox) -> None:
+def _pixels(shot) -> np.ndarray:
+    """Ảnh chụp màn hình -> mảng (cao, rộng, BGRX), không sao chép."""
+    w, h = shot.size
+    return np.frombuffer(shot.raw, np.uint8).reshape(h, w, 4)
+
+
+def _differs(gray: np.ndarray, before: np.ndarray, ignored) -> bool:
+    """Ảnh có khác lần đọc trước không, bỏ qua chỗ các dòng bị lọc (FPS/ping nhảy số...).
+
+    So ở độ phân giải gốc để nét chữ mảnh không bị nhoè mất."""
+    diff = cv2.threshold(cv2.absdiff(gray, before), 24, 255, cv2.THRESH_BINARY)[1]
+    for x0, y0, x1, y1 in ignored:
+        diff[max(0, int(y0 - 4)):int(y1 + 5), max(0, int(x0 - 6)):int(x1 + 41)] = 0
+    return cv2.countNonZero(diff) >= 6
+
+
+def _paint(b: Block, img: np.ndarray, bbox) -> None:
     """Lấy màu nền cho khung; khung đang đứng im chỉ đổi màu khi nền khác hẳn (khỏi nhấp nháy)."""
     bg, fg = sample_colors(img, bbox)
     if b.held and b.bg and max(abs(int(bg[i:i + 2], 16) - int(b.bg[i:i + 2], 16)) for i in (1, 3, 5)) < 48:
@@ -271,7 +296,7 @@ class OcrWorker(threading.Thread):
     def run(self) -> None:
         loop = asyncio.new_event_loop()
         ocr = reader = None  # reader: lựa chọn bộ đọc đang dùng
-        ref_gray = None  # ảnh xám ở lần OCR gần nhất
+        ref_raw = ref_gray = None  # ảnh ở lần OCR gần nhất (nguyên gốc và ảnh xám)
         last_ocr = 0.0
         noisy = False   # ảnh hay đổi nhưng chữ thì không (nền động)
         line_filter, filter_key = None, None
@@ -288,15 +313,16 @@ class OcrWorker(threading.Thread):
                     if cfg["region"] is None:
                         raise RuntimeError("Chưa chọn vùng")
                     if ocr is None or (ocr.lang_tag, reader) != (cfg["ocr_lang"], cfg["reader"]):
-                        if ocr is not None and hasattr(ocr, "close"):
+                        if ocr is not None:
                             ocr.close()
                         self.app.events.put(("status", "Đang nạp bộ đọc chữ..."))
                         ocr, note = create_ocr(cfg["ocr_lang"], cfg["reader"])
                         reader = cfg["reader"]
+                        trim_memory()  # trả lại phần RAM chỉ dùng lúc nạp mô hình
                         self.app.events.put(("status", note or "Đang chạy..."))
                     cfg_key = (cfg["region"], cfg["ocr_lang"], cfg["target"])
                     if cfg_key != last_cfg:  # đổi vùng/ngôn ngữ -> làm lại từ đầu
-                        ref_gray, prev_blocks, prev_trans, last_cfg = None, [], [], cfg_key
+                        ref_raw, prev_blocks, prev_trans, last_cfg = None, [], [], cfg_key
                         self.pending = []
 
                     fkey = (cfg["ignore_stats"], cfg["ignore_words"])
@@ -318,34 +344,23 @@ class OcrWorker(threading.Thread):
 
                     shot = sct.grab({"left": x, "top": y, "width": w, "height": h})
                     t_cap = time.monotonic()
-                    img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-
                     # Phát hiện thay đổi: so với ảnh ở lần OCR gần nhất (không phải khung hình
                     # liền trước) để thay đổi từ từ như chữ mờ dần/biến mất vẫn cộng dồn và được
-                    # phát hiện; so ở độ phân giải gốc để nét chữ mảnh không bị nhoè mất.
-                    gray = img.convert("L")
-                    if ref_gray is None or ref_gray.size != gray.size:
-                        changed = True
-                    else:
-                        diff = ImageChops.difference(gray, ref_gray).point(lambda v: 255 if v > 24 else 0)
-                        if ocr.skipped:  # làm ngơ chỗ các dòng bị lọc (FPS/ping nhảy số...)
-                            d = ImageDraw.Draw(diff)
-                            for x0, y0, x1, y1 in ocr.skipped:
-                                d.rectangle((x0 - 6, y0 - 4, x1 + 40, y1 + 4), fill=0)
-                        changed = diff.histogram()[255] >= 6
+                    # phát hiện. Màn hình đứng yên thì giống hệt từng byte -> khỏi xử lý gì thêm.
+                    frozen = shot.raw == ref_raw
+                    if not frozen:
+                        frame = _pixels(shot)
+                        gray = cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
+                    changed = not frozen and (ref_raw is None or _differs(gray, ref_gray, ocr.skipped))
                     now = time.monotonic()
                     if changed:
                         last_activity = now
-                    if not changed:
+                    else:
                         noisy = False  # màn hình yên lặng -> lần đổi tới là đáng tin
-                    elif noisy and now - last_ocr < cfg["interval"] / 1000:
-                        # Nền liên tục đổi (vd video sau chữ đứng yên) mà lần OCR trước không thấy
-                        # chữ xê dịch -> giữ nhịp quét bình thường, không OCR liên tục tốn CPU.
-                        changed = False
                     by_diff = changed
                     # Lưới an toàn: đang hiện bản dịch thì định kỳ đọc lại, không để bản dịch
-                    # dính trên màn hình khi chữ gốc đã mất.
-                    if prev_blocks and now - last_ocr > 2.0:
+                    # dính trên màn hình khi chữ gốc đã mất (thay đổi quá nhẹ nên không nhận ra).
+                    if prev_blocks and not frozen and now - last_ocr > 2.0:
                         changed = True
                     # Chữ đang di chuyển: quét liên tục để biết ngay khi nó dừng (khung khỏi trôi quá)
                     if now < self.track_until:
@@ -354,10 +369,14 @@ class OcrWorker(threading.Thread):
                     self.force_ocr = False
 
                     if changed:
-                        ref_gray, last_ocr = gray, time.monotonic()
-                        last_full = last_ocr
+                        if frozen:
+                            frame = _pixels(shot)
+                        else:
+                            ref_raw, ref_gray = shot.raw, gray
+                        last_ocr = last_full = time.monotonic()
+                        img = cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
                         blocks = loop.run_until_complete(ocr.recognize(img, line_filter))
-                        blocks = [b for b in blocks if len(b.text.strip()) > 1 and _has_letters(b.text)]
+                        blocks = [b for b in blocks if _has_letters(b.text)]
                         result = self._match(blocks, prev_blocks, prev_trans, src, cfg["target"], t_cap)
                         if result is not None:
                             blocks, trans = result
@@ -374,19 +393,21 @@ class OcrWorker(threading.Thread):
                     self.app.events.put(("error", str(e)))
                     self.stop_event.wait(5 if isinstance(e, RateLimited) else 2)
                     continue
-                elapsed = time.perf_counter() - t0
-                tracking = time.monotonic() < self.track_until
-                if tracking:
+                now = time.monotonic()
+                resume = 0.0  # chưa tới lúc này thì chưa cần nhìn lại màn hình
+                if now < self.track_until:
                     period = TRACK_INTERVAL
-                elif prev_blocks:
-                    # đang hiện bản dịch: so ảnh thường xuyên để bắt kịp ngay lúc chữ bắt đầu di
-                    # chuyển/biến mất (chỉ OCR khi ảnh thật sự đổi); màn hình đứng yên > 3 s thì giãn nhịp
-                    quiet = time.monotonic() - last_activity > 3.0
-                    period = min(IDLE_WATCH if quiet else WATCH_INTERVAL, cfg["interval"] / 1000)
                 else:
+                    # Nền liên tục đổi (vd video sau chữ đứng yên) mà chữ không xê dịch -> giữ nhịp quét
+                    # bình thường, không OCR liên tục.
+                    resume = last_ocr + max(SCAN_GAP, cfg["interval"] / 1000 if noisy else 0)
                     period = cfg["interval"] / 1000
-                self.stop_event.wait(max(0.01, period - elapsed))
-        if ocr is not None and hasattr(ocr, "close"):
+                    if prev_blocks:
+                        # đang hiện bản dịch: so ảnh thường xuyên để bắt kịp ngay lúc chữ bắt đầu di chuyển/
+                        # biến mất (chỉ OCR khi ảnh thật sự đổi); màn hình đứng yên > 3 s thì giãn nhịp
+                        period = min(period, IDLE_WATCH if now - last_activity > 3.0 else WATCH_INTERVAL)
+                self.stop_event.wait(max(0.01, period - (time.perf_counter() - t0), resume - now))
+        if ocr is not None:
             ocr.close()  # trả lại bộ nhớ GPU
         loop.close()
 
@@ -421,11 +442,11 @@ class OcrWorker(threading.Thread):
 
         shot = sct.grab({"left": rx + cx0, "top": ry + cy0, "width": cx1 - cx0, "height": cy1 - cy0})
         t_cap = time.monotonic()
-        crop = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        crop = cv2.cvtColor(_pixels(shot), cv2.COLOR_BGRA2BGR)
         keep_skipped = ocr.skipped  # vùng các dòng bị lọc là của ảnh toàn vùng -> giữ nguyên
         new = loop.run_until_complete(ocr.recognize(crop, line_filter, origin=(cx0, cy0)))
         ocr.skipped = keep_skipped
-        new = [b for b in new if len(b.text.strip()) > 1 and _has_letters(b.text)]
+        new = [b for b in new if _has_letters(b.text)]
         for b in new:
             for ln in b.lines:
                 ln.x += cx0
@@ -449,28 +470,16 @@ class OcrWorker(threading.Thread):
         return blocks, trans
 
     def _cached(self, b: Block, src: str, target: str) -> bool:
-        return all(self.translator.is_cached(_mt_input(sg), src, target)
-                   for sg in b.segments if _has_letters(sg))
+        return self.translator.is_cached(_mt_input(b.text), src, target)
 
     def _translate_blocks(self, blks: list[Block], src: str, target: str, fn=None) -> list[str]:
-        """Dịch từng phần của mỗi đoạn (giữ cách xuống dòng như chữ gốc), gộp chung 1 lần gọi."""
+        """Dịch nhiều đoạn trong 1 lần gọi; đoạn trùng nhau chỉ dịch một lần."""
         if not blks:
             return []
-        segs = [b.segments for b in blks]
-        todo = list(dict.fromkeys(_mt_input(sg) for ss in segs for sg in ss if _has_letters(sg)))
-        fn = fn or self.translator.translate_many
-        done = dict(zip(todo, fn(todo, src, target) if todo else []))
-        out = []
-        for ss in segs:
-            lines = []
-            for sg in ss:
-                if not _has_letters(sg):
-                    lines.append(sg)  # số/ký hiệu: giữ nguyên
-                    continue
-                tr = done.get(_mt_input(sg), sg)
-                lines.append(tr.upper() if _mt_input(sg) != sg else tr)
-            out.append("\n".join(lines))
-        return out
+        inputs = [_mt_input(b.text) for b in blks]
+        todo = list(dict.fromkeys(inputs))
+        done = dict(zip(todo, (fn or self.translator.translate_many)(todo, src, target)))
+        return [done[q].upper() if q != b.text else done[q] for b, q in zip(blks, inputs)]
 
     def _match(self, blocks, prev_blocks, prev_trans, src, target, t_cap=0.0):
         """Ghép đoạn mới với đoạn cũ gần giống (OCR đọc nhầm vài ký tự) để dùng lại bản dịch.
@@ -725,6 +734,9 @@ class OverlayWindow:
         for uid in [u for u in self.boxes if u not in seen]:
             self._delete(self.boxes.pop(uid))
 
+        if not self.boxes:  # không có gì để hiện: bỏ hẳn lớp phủ để Windows vẽ thẳng game lên màn hình
+            self.win.withdraw()
+            return
         if self.win.state() == "withdrawn":
             self.win.deiconify()
         self.win.lift()
@@ -965,7 +977,8 @@ class App:
             "target": "vi", "mode": "overlay", "interval": 700, "opacity": 1.0,
             "show_orig": False, "panel_geometry": None, "auto_color": True,
             "ignore_stats": True, "ignore_words": "", "progressive": True, "reader": "auto",
-            "close_to_tray": True, "mymemory_email": "", "engine": "online", "offline_unload_minutes": 5, "hotkeys": {k: dict(v) for k, v in DEFAULT_HOTKEYS.items()},
+            "close_to_tray": True, "mymemory_email": "", "engine": "online", "offline_unload_minutes": 5,
+            "hotkeys": {k: dict(v) for k, v in DEFAULT_HOTKEYS.items()},
         }
         self._load_config()
         self.translator = Translator(self.cfg["mymemory_email"], self.cfg["engine"])

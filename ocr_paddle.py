@@ -6,34 +6,103 @@ Cùng cách dùng với WindowsOcr trong ocr_engine.py. Mỗi lần quét:
 """
 from __future__ import annotations
 
-import logging
 import time
+from importlib.util import find_spec
+from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image
+import onnxruntime as ort
 
 from ocr_engine import Block, Line, LineFilter, group_lines
 from text_fix import fix_text
 
 # GPU phải chuẩn bị lại (~0,3 s) mỗi khi gặp cỡ ảnh lạ -> chỉ dùng vài cỡ cố định, thiếu thì đệm thêm.
 DET_WIDTHS, DET_HEIGHTS = (320, 640, 960), (160, 320, 544, 960)
+KEEP_SIZES = 5  # số cỡ giữ sẵn trên GPU cho mỗi mô hình (mỗi cỡ ~80 MB)
 REC_HEIGHT, REC_WIDTHS = 48, (320, 640, 1280, 1920)  # đủ rộng để câu dài không bị ép mất khoảng trắng
-REC_BATCH = {320: 4, 640: 2, 1280: 1, 1920: 1}  # dòng dài đọc từng dòng: đỡ ~500 MB bộ nhớ GPU
+SHORT, GROUP = REC_WIDTHS[0], 4  # chỉ dòng ngắn gom 4 dòng/lượt mới lợi; dòng dài đọc lẻ
+DET_THRESH, BOX_THRESH = 0.3, 0.3  # chữ mảnh có điểm khung thấp; khung rác bị chặn ở điểm đọc chữ
+UNCLIP = 1.6  # mô hình chỉ tô phần lõi dòng chữ -> nới khung ra theo tỉ lệ này
 MIN_SCORE = 0.6
 CACHE_SIZE = 400
 MARGIN = 12  # px
+SURE_REST = 1.0  # giây: chữ trên cảnh động đã đọc 2 lần ra như nhau thì nghỉ bấy lâu mới đọc lại
 JUNK_REST = 1.5  # giây: chỗ vừa đọc ra rác (biểu tượng) thì nghỉ bấy lâu mới đọc lại
+
+cv2.setNumThreads(2)  # mặc định chiếm mọi nhân CPU, giành với game
+
+
+class _Model:
+    """Một mô hình trên GPU, mỗi cỡ ảnh đầu vào một phiên riêng.
+
+    - Cỡ cố định thì GPU nhận trọn mô hình một lần; cỡ tự do thì CPU phải gửi từng lớp (chậm hơn 2 lần).
+    - onnxruntime chờ GPU bằng cách quay vòng, đốt trọn một nhân CPU. Nên ở đây gửi việc xong thì ngủ gần
+      hết thời gian dự kiến rồi mới lấy kết quả: cùng tốc độ mà CPU còn 1/6."""
+
+    def __init__(self, filename: str, free_axes: tuple[int, ...]):
+        # không import rapidocr: chỉ cần file mô hình của nó, còn gói đó kéo theo nhiều thư viện nặng
+        self.path = Path(find_spec("rapidocr").origin).parent / "models" / filename
+        self.free_axes = free_axes
+        self.sessions: dict[tuple, list] = {}  # cỡ -> [phiên, thời gian ngủ, thời gian lấy kết quả nhanh nhất]
+
+    def _open(self, shape: tuple[int, ...]) -> list:
+        opts = ort.SessionOptions()
+        opts.log_severity_level = 4
+        opts.enable_cpu_mem_arena = False
+        opts.intra_op_num_threads = 1
+        opts.add_session_config_entry("ep.dml.disable_memory_arena", "1")  # khỏi giữ sẵn ~280 MB bộ nhớ GPU
+        for i, axis in enumerate(self.free_axes):
+            opts.add_free_dimension_override_by_name(f"DynamicDimension.{i}", shape[axis])
+        session = ort.InferenceSession(str(self.path), opts, providers=["DmlExecutionProvider", "CPUExecutionProvider"])
+        if session.get_providers()[0] != "DmlExecutionProvider":
+            raise RuntimeError("không dùng được GPU (DirectML)")
+        slot = [session, 0.0, 0.0]
+        blank = np.zeros(shape, np.float32)
+        self._run(slot, blank)  # lần đầu GPU phải chuẩn bị nên rất chậm, không tính
+        start = time.perf_counter()
+        self._run(slot, blank)
+        slot[1] = time.perf_counter() - start + 0.05
+        slot[2] = self._run(slot, blank)[1]  # GPU chắc chắn đã xong: đây là riêng thời gian chép kết quả
+        slot[1] = max(0.0, slot[1] - 0.06)
+        return slot
+
+    @staticmethod
+    def _run(slot: list, x: np.ndarray) -> tuple[np.ndarray, float]:
+        session, nap, _ = slot
+        io = session.io_binding()
+        io.bind_cpu_input(session.get_inputs()[0].name, x)
+        io.bind_output(session.get_outputs()[0].name, "dml", 0)
+        session.run_with_iobinding(io)
+        time.sleep(nap)
+        start = time.perf_counter()
+        out = io.copy_outputs_to_cpu()[0]
+        return out, time.perf_counter() - start
+
+    def run(self, x: np.ndarray) -> np.ndarray:
+        slot = self.sessions.pop(x.shape, None) or self._open(x.shape)
+        self.sessions[x.shape] = slot  # cỡ vừa dùng nằm cuối
+        if len(self.sessions) > KEEP_SIZES:
+            del self.sessions[next(iter(self.sessions))]
+        out, wait = self._run(slot, x)
+        # chỉnh thời gian ngủ theo tải GPU hiện tại, nhắm dậy sớm hơn GPU khoảng 2 ms
+        early = wait - slot[2]
+        slot[1] = slot[1] * 0.9 if early < 0.0007 else max(0.0, slot[1] + 0.5 * (early - 0.002))
+        return out
+
+    def metadata(self, key: str) -> str:
+        return next(iter(self.sessions.values()))[0].get_modelmeta().custom_metadata_map[key]
 
 
 class _Seen:
     """Một dòng đã đọc: ảnh của nó, chữ đọc được và chỗ thấy lần cuối (toạ độ trên cả vùng quét)."""
-    __slots__ = ("thumb", "text", "score", "box", "around", "ink", "read_at")
+    __slots__ = ("thumb", "text", "score", "box", "around", "ink", "read_at", "sure")
 
     def __init__(self, thumb, text, score):
         self.thumb, self.text, self.score = thumb, text, score
         self.box = self.around = self.ink = None
         self.read_at = time.monotonic()
+        self.sure = False  # lần đọc trước ở đúng chỗ này cũng ra y như vậy
 
     @property
     def is_junk(self) -> bool:
@@ -44,18 +113,47 @@ def _bucket(value: float, sizes: tuple[int, ...]) -> int:
     return next((s for s in sizes if value <= s), sizes[-1])
 
 
+def _to_blob(images: list[np.ndarray]) -> np.ndarray:
+    """Chuẩn hoá ảnh BGR về [-1, 1], xếp thành (số ảnh, 3, cao, rộng)."""
+    return cv2.dnn.blobFromImages(images, 1 / 127.5, mean=(127.5, 127.5, 127.5))
+
+
+def _text_boxes(prob: np.ndarray) -> list[tuple[float, float, float, float]]:
+    """Bản đồ xác suất "đây là chữ" -> khung thẳng đứng bao từng dòng."""
+    mask = cv2.dilate((prob > DET_THRESH).astype(np.uint8), np.ones((2, 2), np.uint8))
+    out = []
+    for contour in cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        center, (w, h), angle = cv2.minAreaRect(contour)
+        if min(w, h) < 3:
+            continue
+        x, y, bw, bh = cv2.boundingRect(contour)
+        area = np.zeros((bh, bw), np.uint8)
+        cv2.fillPoly(area, [(cv2.boxPoints((center, (w, h), angle)) - (x, y)).astype(np.int32)], 1)
+        if cv2.mean(prob[y:y + bh, x:x + bw], area)[0] < BOX_THRESH:
+            continue
+        grow = 2 * w * h * UNCLIP / (2 * (w + h))
+        corners = cv2.boxPoints((center, (w + grow, h + grow), angle)).round()
+        out.append((*corners.min(axis=0).tolist(), *corners.max(axis=0).tolist()))
+    return out
+
+
 def _thumb(crop: np.ndarray) -> np.ndarray:
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     w = max(4, round(crop.shape[1] * 16 / crop.shape[0]))
     return cv2.resize(gray, (w, 16), interpolation=cv2.INTER_AREA).astype(np.int16)
 
 
-def _around(gray: np.ndarray, box) -> np.ndarray | None:
-    """Ảnh xám của khung kèm viền xung quanh (có viền thì chữ dài thêm một ký tự cũng lộ ra)."""
-    x0, y0, x1, y1 = box[0] - MARGIN, box[1] - MARGIN, box[2] + MARGIN, box[3] + MARGIN
-    if x0 < 0 or y0 < 0 or x1 > gray.shape[1] or y1 > gray.shape[0]:
+def _near(a, b) -> bool:
+    return all(abs(p - q) <= MARGIN for p, q in zip(a, b))
+
+
+def _around(padded: np.ndarray, box) -> np.ndarray | None:
+    """Ảnh xám của khung kèm viền xung quanh (có viền thì chữ dài thêm một ký tự cũng lộ ra).
+    padded: ảnh xám đã đệm thêm MARGIN mỗi phía, để dòng sát mép màn hình cũng có viền."""
+    x0, y0, x1, y1 = box[0], box[1], box[2] + 2 * MARGIN, box[3] + 2 * MARGIN
+    if x0 < 0 or y0 < 0 or x1 > padded.shape[1] or y1 > padded.shape[0]:
         return None
-    return gray[y0:y1, x0:x1]
+    return padded[y0:y1, x0:x1]
 
 
 def _join_rows(items: list[tuple[str, tuple]]) -> list[tuple[str, tuple]]:
@@ -103,10 +201,15 @@ def _content_area(bgr: np.ndarray, margin: int = 24) -> tuple[int, int, int, int
     """Bỏ phần viền một màu trống trơn. Một câu lẻ loi giữa màn hình trống làm mô hình tìm dòng bỏ sót,
     cắt sát lại thì thấy. Trả về (0, 0, 0, 0) nếu cả ảnh một màu."""
     h, w = bgr.shape[:2]
-    small = np.ascontiguousarray(bgr[::2, ::2])
-    edge = np.full_like(small, bgr[0, 0])
-    ink = cv2.cvtColor(cv2.absdiff(small, edge), cv2.COLOR_BGR2GRAY) > 12
-    rows, cols = np.flatnonzero(ink.any(axis=1)), np.flatnonzero(ink.any(axis=0))
+    corner = bgr[0, 0].astype(int)
+
+    def ink(part):
+        return cv2.inRange(np.ascontiguousarray(part[::2, ::2]), corner - 12, corner + 12) == 0
+
+    if all(ink(p).any() for p in (bgr[:margin], bgr[-margin:], bgr[:, :margin], bgr[:, -margin:])):
+        return 0, 0, w, h  # cảnh game thường phủ kín màn hình: khỏi phải soi cả ảnh
+    found = ink(bgr)
+    rows, cols = np.flatnonzero(found.any(axis=1)), np.flatnonzero(found.any(axis=0))
     if not len(rows):
         return 0, 0, 0, 0
     return (max(0, 2 * int(cols[0]) - margin), max(0, 2 * int(rows[0]) - margin),
@@ -114,37 +217,22 @@ def _content_area(bgr: np.ndarray, margin: int = 24) -> tuple[int, int, int, int
 
 
 class PaddleOcr:
-    name = "GPU"
-
     def __init__(self, lang_tag: str):
-        from rapidocr import RapidOCR
-
         self.lang_tag = lang_tag
         self.skipped: list[tuple[float, float, float, float]] = []
         self.lines_read = 0  # tổng số dòng đã phải đọc (để kiểm tra bộ nhớ dòng)
         self._seen: list[_Seen] = []
         self._shown: list[_Seen] = []  # các dòng của lần quét trước
-        logging.getLogger("RapidOCR").setLevel(logging.CRITICAL)
-        engine = RapidOCR(params={
-            "Global.log_level": "critical", "Global.use_cls": False,
-            "EngineConfig.onnxruntime.use_dml": True,
-            "Det.limit_type": "max", "Det.limit_side_len": 4096,  # tự co ảnh ở _find_lines
-            "Det.box_thresh": 0.3,  # chữ mảnh có điểm khung thấp; khung rác bị chặn ở điểm đọc chữ
-            "Rec.rec_batch_num": max(REC_BATCH.values()),
-        })
-        self._det, self._rec = engine._load_det_model(), engine._load_rec_model()
-        providers = self._det.session.session.get_providers()
-        if "DmlExecutionProvider" not in providers:
-            raise RuntimeError("không dùng được GPU (DirectML)")
-        blank = np.full((REC_HEIGHT, 64, 3), 40, np.uint8)
+        self._det = _Model("PP-OCRv6_det_small.onnx", (0, 2, 3))
+        self._rec = _Model("PP-OCRv6_rec_small.onnx", (0, 3))
         full = np.zeros((1080, 1920, 3), np.uint8)
-        self._detect(full)  # lần đầu GPU phải chuẩn bị nên rất chậm, không tính
+        self._detect(full)
         start = time.perf_counter()
         self._detect(full)
         self.startup_ms = (time.perf_counter() - start) * 1000
-        for w in REC_WIDTHS:
-            self._read_lines([cv2.resize(blank, (w - 8, REC_HEIGHT))])
-        self.lines_read = 0
+        for lines, w in ((GROUP, SHORT), *((1, w) for w in REC_WIDTHS[:3])):  # cỡ 1920 rất hiếm: gặp mới nạp
+            self._rec.run(np.zeros((lines, 3, REC_HEIGHT, w), np.float32))
+        self._chars = ["", *self._rec.metadata("character").splitlines(), " "]  # 0 = không có chữ
 
     # ---- bước 1: tìm dòng
     def _find_lines(self, bgr: np.ndarray) -> list[tuple[int, int, int, int]]:
@@ -155,20 +243,24 @@ class PaddleOcr:
         part = bgr[top:bottom, left:right]
         return [(x0 + left, y0 + top, x1 + left, y1 + top) for x0, y0, x1, y1 in self._detect(part)]
 
-    def _detect(self, bgr: np.ndarray) -> list[tuple[int, int, int, int]]:
+    @staticmethod
+    def _det_input(bgr: np.ndarray) -> tuple[np.ndarray, float]:
+        """Thu ảnh vào cỡ nhỏ nhất chứa vừa. Trả về (đầu vào mô hình, tỉ lệ thu nhỏ)."""
         h, w = bgr.shape[:2]
         scale = min(1.0, DET_WIDTHS[-1] / w, DET_HEIGHTS[-1] / h)
-        sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
-        small = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA) if scale < 1 else bgr
-        canvas = np.zeros((_bucket(sh, DET_HEIGHTS), _bucket(sw, DET_WIDTHS), 3), np.uint8)
-        canvas[:sh, :sw] = small
-        # chuẩn hoá ảnh về [-1, 1] (như thư viện làm, nhưng nhanh hơn ~10 lần)
-        blob = cv2.dnn.blobFromImage(canvas, 1 / 127.5, mean=(127.5, 127.5, 127.5))
-        boxes, _ = self._det.postprocess_op(self._det.session(blob), canvas.shape[:2])
+        if scale < 1:
+            bgr = cv2.resize(bgr, (max(1, round(w * scale)), max(1, round(h * scale))), interpolation=cv2.INTER_AREA)
+        h, w = bgr.shape[:2]
+        canvas = np.zeros((_bucket(h, DET_HEIGHTS), _bucket(w, DET_WIDTHS), 3), np.uint8)
+        canvas[:h, :w] = bgr
+        return _to_blob([canvas]), scale
+
+    def _detect(self, bgr: np.ndarray) -> list[tuple[int, int, int, int]]:
+        h, w = bgr.shape[:2]
+        x, scale = self._det_input(bgr)
         out = []
-        for q in boxes:
-            x0, y0 = q.min(axis=0) / scale
-            x1, y1 = q.max(axis=0) / scale
+        for box in _text_boxes(self._det.run(x)[0, 0]):
+            x0, y0, x1, y1 = (v / scale for v in box)
             x0, y0, x1, y1 = max(0, int(x0)), max(0, int(y0)), min(w, int(x1 + 1)), min(h, int(y1 + 1))
             if y1 - y0 >= 6 and x1 - x0 >= 1.15 * (y1 - y0):  # gần vuông là biểu tượng, không phải chữ
                 out.append((x0, y0, x1, y1))
@@ -176,50 +268,52 @@ class PaddleOcr:
 
     # ---- bước 2: đọc chữ
     def _read_lines(self, crops: list[np.ndarray]) -> list[tuple[str, float]]:
-        from rapidocr.ch_ppocr_rec import TextRecInput
-
         out: list[tuple[str, float]] = [("", 0.0)] * len(crops)
         groups: dict[int, list[int]] = {}
         for i, c in enumerate(crops):
             groups.setdefault(_bucket(c.shape[1] * REC_HEIGHT / c.shape[0], REC_WIDTHS), []).append(i)
         for width, idx in groups.items():
-            size = REC_BATCH[width]
-            for k in range(0, len(idx), size):
-                part = idx[k:k + size]
+            while idx:
+                size = GROUP if width == SHORT and len(idx) >= GROUP - 1 else 1
+                part, idx = idx[:size], idx[size:]
                 batch = [np.full((REC_HEIGHT, width, 3), 127, np.uint8) for _ in range(size)]
                 for page, i in zip(batch, part):
                     c = crops[i]
                     cw = min(width, max(1, round(c.shape[1] * REC_HEIGHT / c.shape[0])))
                     page[:, :cw] = cv2.resize(c, (cw, REC_HEIGHT), interpolation=cv2.INTER_LINEAR)
-                res = self._rec(TextRecInput(img=batch, return_word_box=False))
-                for i, text, score in zip(part, res.txts, res.scores):
-                    out[i] = (text, float(score))
+                for i, probs in zip(part, self._rec.run(_to_blob(batch))):
+                    out[i] = self._decode(probs)
         self.lines_read += len(crops)
         return out
+
+    def _decode(self, probs: np.ndarray) -> tuple[str, float]:
+        """probs: (bước, ký tự). Bỏ các bước trống và ký tự lặp lại của bước liền trước."""
+        best = probs.argmax(axis=1)
+        keep = np.flatnonzero((best != 0) & (best != np.concatenate(([0], best[:-1]))))
+        if not len(keep):
+            return "", 0.0
+        return "".join(self._chars[c] for c in best[keep]), float(probs[keep, best[keep]].mean())
 
     def _still_there(self, gray: np.ndarray, box, origin) -> _Seen | None:
         """Dòng cũ ở đúng chỗ này mà hình vẫn y nguyên -> giữ cả chữ lẫn vị trí cũ (khung khỏi rung)."""
         ox, oy = origin
         for s in reversed(self._seen):
-            if s.box is None:
-                continue
             old = (s.box[0] - ox, s.box[1] - oy, s.box[2] - ox, s.box[3] - oy)
-            if max(abs(a - b) for a, b in zip(old, box)) > MARGIN:
+            if not _near(old, box):
                 continue
-            if s.is_junk and time.monotonic() - s.read_at < JUNK_REST:
+            age = time.monotonic() - s.read_at
+            if s.is_junk and age < JUNK_REST:
                 return s
-            if s.around is None:
-                continue
-            now = _around(gray, old)
-            if now is not None and _same_ink(_ink(now), s.ink):
+            now = None if s.around is None else _around(gray, old)
+            if now is not None and (_same_ink(_ink(now), s.ink)
+                                    or s.sure and age < SURE_REST and _still_visible(now, s.around)):
                 return s
         return None
 
-    async def recognize(self, img: Image.Image, ignore: LineFilter | None = None,
+    async def recognize(self, bgr: np.ndarray, ignore: LineFilter | None = None,
                         origin: tuple[int, int] = (0, 0)) -> list[Block]:
-        """origin: góc trên trái của img trong cả vùng quét (khi chỉ quét một phần)."""
-        bgr = np.ascontiguousarray(np.asarray(img.convert("RGB"))[:, :, ::-1])
-        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        """origin: góc trên trái của ảnh trong cả vùng quét (khi chỉ quét một phần)."""
+        gray = cv2.copyMakeBorder(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), *[MARGIN] * 4, cv2.BORDER_REPLICATE)
         ox, oy = origin
         boxes = self._find_lines(bgr)
         known: list[_Seen | None] = [self._still_there(gray, b, origin) for b in boxes]
@@ -238,6 +332,7 @@ class PaddleOcr:
             if thumbs[i] is not None:  # dòng mới hoặc vừa đổi chỗ
                 around = _around(gray, box)
                 k.box = (box[0] + ox, box[1] + oy, box[2] + ox, box[3] + oy)
+                k.sure = any(s.text == k.text and _near(s.box, k.box) for s in self._shown)
                 k.around = None if around is None else around.copy()
                 k.ink = None if around is None else _ink(around)
         # dòng thấy ở lần trước mà lần này bị bỏ sót, nhưng nét chữ vẫn còn đó -> giữ lại, khỏi nháy

@@ -2,10 +2,16 @@
 import json
 from pathlib import Path
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 IMAGES = Path(__file__).with_name("images")
 SCREEN = (1919, 1076)
+
+
+def bgr(img):
+    """Ảnh PIL -> mảng BGR như app đưa cho bộ đọc chữ."""
+    return np.ascontiguousarray(np.asarray(img.convert("RGB"))[:, :, ::-1])
 
 
 def _on_screen(img, at=(400, 150), color="#101820"):

@@ -6,6 +6,7 @@ from pathlib import Path
 from PIL import Image
 
 from ocr_engine import LineFilter, WindowsOcr
+from tests.corpus import bgr
 from text_fix import fix_words
 
 IMAGES = Path(__file__).with_name("images")
@@ -61,17 +62,17 @@ class TerrariaTooltipTest(unittest.TestCase):
         img = Image.open(IMAGES / "terraria_tooltip.png").convert("RGB")
         full = Image.new("RGB", (1919, 1076), "#3a5fd0")  # quét toàn màn hình như người dùng
         full.paste(img, (300, 200))
-        blocks = asyncio.run(WindowsOcr("en-US").recognize(full, LineFilter()))
+        blocks = asyncio.run(WindowsOcr("en-US").recognize(bgr(full), LineFilter()))
         # app bỏ các đoạn dưới 2 chữ cái (mẩu nền bị đọc nhầm)
         blocks = [b for b in blocks if sum(c.isalpha() for c in b.text) >= 2]
-        self.assertEqual([s for b in blocks for s in b.segments],
+        self.assertEqual([b.text for b in blocks],
                          ["Grappling Hook", "Equipable", "'Get over here!'", "Press E to launch hook",
                           "Research 1 more to unlock duplication"])
 
     def test_full_screen_with_inventory_open(self):
         blocks = asyncio.run(WindowsOcr("en-US").recognize(
-            Image.open(IMAGES / "terraria_rope.png").convert("RGB"), LineFilter()))
-        lines = [s for b in blocks for s in b.segments if sum(c.isalpha() for c in s) >= 2]
+            bgr(Image.open(IMAGES / "terraria_rope.png")), LineFilter()))
+        lines = [b.text for b in blocks if sum(c.isalpha() for c in b.text) >= 2]
         # Hai chỗ OCR chưa đọc nổi font này nên không kiểm: "Rope" (ra "Pope", cũng là từ có thật)
         # và số "+3" trước "range"
         self.assertEqual([s.removeprefix("+3 ") for s in lines if "(100)" not in s],

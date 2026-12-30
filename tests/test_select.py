@@ -6,10 +6,13 @@ from ocr_engine import WindowsOcr
 
 
 class Fast:
-    name, startup_ms = "GPU", 120
+    startup_ms = 120
 
     def __init__(self, lang):
         self.lang_tag = lang
+
+    def close(self):
+        pass
 
 
 class Slow(Fast):

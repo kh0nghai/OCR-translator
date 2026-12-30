@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from ocr_engine import LineFilter
-from tests.corpus import IMAGES, SCREEN, cases, text_box
+from tests.corpus import IMAGES, SCREEN, bgr, cases, text_box
 from tests.fake_ui import inventory
 
 try:
@@ -19,7 +19,7 @@ else:
 
 
 def read(img):
-    return [b.text for b in asyncio.run(OCR.recognize(img, LineFilter())) if sum(c.isalpha() for c in b.text) >= 2]
+    return [b.text for b in asyncio.run(OCR.recognize(bgr(img), LineFilter())) if sum(c.isalpha() for c in b.text) >= 2]
 
 
 def screen(text, size=24, at=(500, 400), bg="#203050"):
@@ -37,9 +37,9 @@ class PaddleTests(unittest.TestCase):
             total += len(expected)
             wrong += [(name, e) for e in expected if e not in got]
             junk += [(name, g) for g in got if g not in expected]
-        print(f"\nđúng {total - len(wrong)}/{total}; hụt {wrong}; thừa {junk}")
-        self.assertGreaterEqual((total - len(wrong)) / total, 0.95)
-        self.assertLessEqual(len(junk), len(wrong))
+        report = f"đúng {total - len(wrong)}/{total}; hụt {wrong}; thừa {junk}"
+        self.assertGreaterEqual((total - len(wrong)) / total, 0.95, report)
+        self.assertLessEqual(len(junk), len(wrong), report)
 
     def test_inventory_grid_is_not_text(self):
         self.assertEqual(read(inventory(cell=52, rows=4, sky="#6fb0e8", slot="#33459f", edge="#20264d")), [])
@@ -60,11 +60,11 @@ class PaddleTests(unittest.TestCase):
         im = Image.open(IMAGES / "terraria_rope.png").convert("RGB")
         im.paste(text_box("Follow the merchant", width=230, bg="#402050"), (900, 700))
         find = lambda blocks: next(b.bbox for b in blocks if "merchant" in b.text)
-        full = find(asyncio.run(OCR.recognize(im)))
+        full = find(asyncio.run(OCR.recognize(bgr(im))))
         before = OCR.lines_read
         for left, top in ((860, 680), (871, 663), (905, 700)):
             crop = im.crop((left, top, left + 350, top + 120))
-            x, y, w, h = find(asyncio.run(OCR.recognize(crop, origin=(left, top))))
+            x, y, w, h = find(asyncio.run(OCR.recognize(bgr(crop), origin=(left, top))))
             self.assertEqual((x + left, y + top, w, h), full)
         self.assertEqual(OCR.lines_read, before)
 
@@ -101,7 +101,7 @@ class PaddleTests(unittest.TestCase):
 
     def test_font_size_estimate(self):
         for size in (16, 24, 40):
-            b = asyncio.run(OCR.recognize(screen("Your quest awaits", size=size)))[0]
+            b = asyncio.run(OCR.recognize(bgr(screen("Your quest awaits", size=size))))[0]
             self.assertLess(abs(b.font_px - size) / size, 0.2, f"{size} -> {b.font_px}")
 
     def test_statistics_lines_are_skipped_and_remembered(self):

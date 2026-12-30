@@ -93,7 +93,7 @@ class MovingBackgroundTests(unittest.TestCase):
         for i in range(8):
             frame = np.clip(base + drift[:, i * 47:i * 47 + w, None] * 0.22, 0, 255).astype(np.uint8)
             before = OCR.lines_read
-            new = [b for b in asyncio.run(OCR.recognize(Image.fromarray(frame))) if _has_letters(b.text)]
+            new = [b for b in asyncio.run(OCR.recognize(np.ascontiguousarray(frame[:, :, ::-1]))) if _has_letters(b.text)]
             cls.reads.append(OCR.lines_read - before)
             result = worker._match(new, blocks, trans, "en", "vi", i * 0.4)
             if result is not None:
@@ -106,7 +106,7 @@ class MovingBackgroundTests(unittest.TestCase):
 
     def test_unchanged_text_is_not_read_again_when_only_the_background_moves(self):
         later = self.reads[2:]
-        self.assertLess(sum(later) / len(later), self.reads[0] * 0.4, self.reads)
+        self.assertLess(sum(later) / len(later), self.reads[0] * 0.2, self.reads)
 
     def test_buttons_side_by_side_stay_separate(self):
         for scan in self.scans:

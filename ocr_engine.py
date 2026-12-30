@@ -7,6 +7,8 @@ import time
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
+import cv2
+import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageOps
 from winrt.windows.globalization import Language
 from winrt.windows.graphics.imaging import BitmapPixelFormat, SoftwareBitmap
@@ -65,11 +67,6 @@ class Block:
         return sum(l.h for l in self.lines) / len(self.lines)
 
     @property
-    def segments(self) -> list[str]:
-        """Các phần dịch riêng. Mỗi khung là đúng một câu (xem group_lines) nên chỉ có một phần."""
-        return [self.text]
-
-    @property
     def font_px(self) -> float:
         """Cỡ font gốc (em, px) của đoạn: trung vị (lệch thấp) cỡ của các từ, để icon lẫn
         trong dòng (trái tim, phím ALT…) không làm ước lượng to ra."""
@@ -78,8 +75,6 @@ class Block:
 
 
 _JUNK_CHARS = set("oO0cCQ•·.,°º")
-
-
 HUGE_LINE = 40  # px
 _BOX_CHARS = set("oO0DQCc")            # hình tròn/ô vuông bo góc hay bị đọc thành các chữ này
 _BOX_LOOKALIKES = set("abdegnpquBU")   # ... và thỉnh thoảng lẫn các chữ này
@@ -279,8 +274,12 @@ class WindowsOcr:
                              and not any(_overlap(ln, have) for have in lines)]
         return lines
 
-    async def recognize(self, img: Image.Image, ignore: "LineFilter | None" = None,
+    def close(self) -> None:
+        """Không giữ gì cần trả lại; có mặt để dùng thay được cho bộ đọc GPU."""
+
+    async def recognize(self, bgr: np.ndarray, ignore: "LineFilter | None" = None,
                         origin: tuple[int, int] = (0, 0)) -> list[Block]:
+        img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
         # Windows OCR đọc chữ nhỏ kém -> phóng to ảnh nhỏ cho chính xác hơn. Ảnh lớn thì giữ nguyên:
         # đo trên ảnh game thật, phóng to toàn màn hình chậm gấp đôi mà không đúng hơn.
         scale = 2.0 if img.height < 700 and img.width < 1600 else 1.0
@@ -378,30 +377,25 @@ def similar_text(a: str, b: str) -> bool:
     return wrong_chars <= max(1.5, 0.08 * length) + 1e-6
 
 
-def sample_colors(img: Image.Image, bbox: tuple[int, int, int, int]) -> tuple[str, str]:
+def sample_colors(bgr: np.ndarray, bbox: tuple[int, int, int, int]) -> tuple[str, str]:
     """Lấy màu nền quanh vùng chữ và chọn màu chữ đen/trắng cho dễ đọc.
 
     Lấy mẫu ở VIỀN NGOÀI sát khung chữ (không lấy bên trong), vì chữ to/đậm có thể chiếm
     phần lớn diện tích bên trong làm màu nền bị lấy nhầm thành màu chữ."""
     x, y, w, h = bbox
     ring = max(3, min(8, h // 4))
-    strips = []
-    for box in ((x - ring, y - ring, x + w + ring, y),          # trên
-                (x - ring, y + h, x + w + ring, y + h + ring),  # dưới
-                (x - ring, y, x, y + h),                        # trái
-                (x + w, y, x + w + ring, y + h)):               # phải
-        l, t, r, b = max(0, box[0]), max(0, box[1]), min(img.width, box[2]), min(img.height, box[3])
-        if r > l and b > t:
-            strips.append(img.crop((l, t, r, b)).convert("RGB"))
-    if not strips:  # khung chữ sát mép ảnh -> lấy bên trong
-        strips = [img.crop((x, y, x + w, y + h)).convert("RGB")]
-    pixels = [px for st in strips for px in st.getdata()]
-    sample = Image.new("RGB", (len(pixels), 1))
-    sample.putdata(pixels)
-    q = sample.quantize(colors=4)
-    palette = q.getpalette()
+    x0, y0 = max(0, x - ring), max(0, y - ring)
+    strips = [bgr[y0:max(0, y), x0:x + w + ring],            # trên
+              bgr[y + h:y + h + ring, x0:x + w + ring],      # dưới
+              bgr[max(0, y):y + h, x0:max(0, x)],            # trái
+              bgr[max(0, y):y + h, x + w:x + w + ring]]      # phải
+    pixels = np.concatenate([s.reshape(-1, 3) for s in strips])
+    if not len(pixels):  # khung chữ sát mép ảnh -> lấy bên trong
+        pixels = bgr[max(0, y):y + h, max(0, x):x + w].reshape(-1, 3)
+    pixels = pixels[::len(pixels) // 800 + 1, ::-1]  # vài trăm điểm là đủ biết màu nền
+    q = Image.fromarray(np.ascontiguousarray(pixels[None])).quantize(colors=4)
     _, idx = max(q.getcolors())
-    r, g, b = palette[idx * 3: idx * 3 + 3]
+    r, g, b = q.getpalette()[idx * 3: idx * 3 + 3]
     lum = 0.299 * r + 0.587 * g + 0.114 * b
     return f"#{r:02x}{g:02x}{b:02x}", ("#000000" if lum > 140 else "#ffffff")
 
