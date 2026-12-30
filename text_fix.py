@@ -115,3 +115,48 @@ def fix_words(words: list[tuple[str, float, float]]) -> str:
         elif t in ("i", "I", "l") and texts[i + 1: i + 2] == ["more"]:
             texts[i] = "1"
     return " ".join(texts)
+
+
+_SMALL_WORDS = frozenset("a i an am as at be by do go he if in is it me my no of on or so to up us we".split())
+
+
+def _split_glued(token: str) -> str:
+    """"beforethe" -> "before the", "Ioversleptagain" -> "I overslept again". Chỉ tách khi từ gốc không có
+    trong từ điển và mọi mảnh đều là từ thông dụng."""
+    word = token.lower()
+    if len(token) < (7 if token[0] == "I" else 8) or not token.isalpha() or not token[1:].islower() or _freq(word):
+        return token
+    best: list[tuple[int, list[int]] | None] = [(0, [])] + [None] * len(word)  # (số mảnh, chỗ cắt)
+    for end in range(1, len(word) + 1):
+        for start in range(max(0, end - 14), end):
+            piece = word[start:end]
+            ok = piece in _SMALL_WORDS if len(piece) <= 2 else _freq(piece) >= (1 if len(piece) >= 7 else 5 * COMMON)
+            if best[start] is not None and ok:
+                cand = (best[start][0] + 1, best[start][1] + [end])
+                if best[end] is None or cand[0] < best[end][0]:
+                    best[end] = cand
+    found = best[-1]
+    if found is None or found[0] > 6:
+        return token
+    cuts = found[1]
+    # tên riêng ghép (Thunderlord, Spellbreaker) viết hoa đầu: chỉ tách khi mảnh đầu là "I"
+    if token[0].isupper() and cuts[0] != 1:
+        return token
+    return " ".join(token[a:b] for a, b in zip([0] + cuts, cuts))
+
+
+def fix_text(text: str) -> str:
+    """Sửa lỗi vặt của một dòng khi không biết khe giữa các từ (bộ đọc GPU)."""
+    # chữ O/l lẫn trong con số
+    text = re.sub(r"(?<![A-Za-z0-9])[1lI][oO]{1,3}(?![A-Za-z0-9])",
+                  lambda m: "1" + "0" * (len(m[0]) - 1), text)
+    text = re.sub(r"(?<=\d)[oO](?=[\doO%]|\b)", "0", text)
+    text = re.sub(r"\bUl\b", "UI", text)
+    text = re.sub(r"(?<![\w'])l(?=\s+[a-z])", "I", text)
+    if _frequencies() is None:
+        return text
+    words = []
+    for w in text.split(" "):
+        core = _core(w)
+        words.append(w.replace(core, _split_glued(core), 1) if core else w)
+    return fix_words([(w, 0.0, 9.0 * len(w)) for w in " ".join(words).split(" ")])

@@ -1,0 +1,182 @@
+"""Đọc chữ bằng PP-OCRv6 trên GPU (DirectML). Chạy offline, mô hình nằm sẵn trong gói rapidocr.
+
+Cùng cách dùng với WindowsOcr trong ocr_engine.py. Mỗi lần quét:
+1. tìm vị trí các dòng chữ trên cả ảnh,
+2. chỉ đọc những dòng mới hoặc vừa đổi; dòng y như cũ thì dùng lại kết quả đã đọc.
+"""
+from __future__ import annotations
+
+import logging
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from ocr_engine import Block, Line, LineFilter, group_lines
+from text_fix import fix_text
+
+# GPU phải chuẩn bị lại (~0,3 s) mỗi khi gặp cỡ ảnh lạ -> chỉ dùng vài cỡ cố định, thiếu thì đệm thêm.
+DET_WIDTHS, DET_HEIGHTS = (320, 640, 960), (160, 320, 544, 960)
+REC_WIDTHS, REC_HEIGHT, REC_BATCH = (320, 640, 1280, 1920), 48, 4  # khuôn rộng để câu dài không bị ép mất khoảng trắng
+MIN_SCORE = 0.6
+CACHE_SIZE = 400
+
+
+class _Seen:
+    """Một dòng đã đọc: ảnh thu nhỏ của nó và chữ đọc được."""
+    __slots__ = ("thumb", "text", "score")
+
+    def __init__(self, thumb, text, score):
+        self.thumb, self.text, self.score = thumb, text, score
+
+
+def _bucket(value: float, sizes: tuple[int, ...]) -> int:
+    return next((s for s in sizes if value <= s), sizes[-1])
+
+
+def _thumb(crop: np.ndarray) -> np.ndarray:
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    w = max(4, round(crop.shape[1] * 16 / crop.shape[0]))
+    return cv2.resize(gray, (w, 16), interpolation=cv2.INTER_AREA).astype(np.int16)
+
+
+def _same_picture(a: np.ndarray, b: np.ndarray) -> bool:
+    """Hai ảnh dòng có như nhau không. So từng ô nhỏ để một ký tự đổi (100 -> 108) cũng nhận ra."""
+    if a.shape != b.shape:
+        return False
+    return cv2.blur(np.abs(a - b).astype(np.float32), (4, 4)).max() < 10
+
+
+def _content_area(bgr: np.ndarray, margin: int = 24) -> tuple[int, int, int, int]:
+    """Bỏ phần viền một màu trống trơn. Một câu lẻ loi giữa màn hình trống làm mô hình tìm dòng bỏ sót,
+    cắt sát lại thì thấy. Trả về (0, 0, 0, 0) nếu cả ảnh một màu."""
+    h, w = bgr.shape[:2]
+    small = np.ascontiguousarray(bgr[::2, ::2])
+    edge = np.full_like(small, bgr[0, 0])
+    ink = cv2.cvtColor(cv2.absdiff(small, edge), cv2.COLOR_BGR2GRAY) > 12
+    rows, cols = np.flatnonzero(ink.any(axis=1)), np.flatnonzero(ink.any(axis=0))
+    if not len(rows):
+        return 0, 0, 0, 0
+    return (max(0, 2 * int(cols[0]) - margin), max(0, 2 * int(rows[0]) - margin),
+            min(w, 2 * int(cols[-1]) + 2 + margin), min(h, 2 * int(rows[-1]) + 2 + margin))
+
+
+class PaddleOcr:
+    name = "GPU"
+
+    def __init__(self, lang_tag: str):
+        from rapidocr import RapidOCR
+
+        self.lang_tag = lang_tag
+        self.skipped: list[tuple[float, float, float, float]] = []
+        self.lines_read = 0  # tổng số dòng đã phải đọc (để kiểm tra bộ nhớ dòng)
+        self._seen: list[_Seen] = []
+        logging.getLogger("RapidOCR").setLevel(logging.CRITICAL)
+        engine = RapidOCR(params={
+            "Global.log_level": "critical", "Global.use_cls": False,
+            "EngineConfig.onnxruntime.use_dml": True,
+            "Det.limit_type": "max", "Det.limit_side_len": 4096,  # tự co ảnh ở _find_lines
+            "Det.box_thresh": 0.3,  # chữ mảnh có điểm khung thấp; khung rác bị chặn ở điểm đọc chữ
+            "Rec.rec_batch_num": REC_BATCH,
+        })
+        self._det, self._rec = engine._load_det_model(), engine._load_rec_model()
+        providers = self._det.session.session.get_providers()
+        if "DmlExecutionProvider" not in providers:
+            raise RuntimeError("không dùng được GPU (DirectML)")
+        blank = np.full((REC_HEIGHT, 64, 3), 40, np.uint8)
+        self._detect(np.zeros((1080, 1920, 3), np.uint8))
+        for w in REC_WIDTHS:
+            self._read_lines([cv2.resize(blank, (w - 8, REC_HEIGHT))])
+        self.lines_read = 0
+
+    # ---- bước 1: tìm dòng
+    def _find_lines(self, bgr: np.ndarray) -> list[tuple[int, int, int, int]]:
+        """[(x0, y0, x1, y1)] trên ảnh gốc."""
+        left, top, right, bottom = _content_area(bgr)
+        if right <= left:
+            return []
+        part = bgr[top:bottom, left:right]
+        return [(x0 + left, y0 + top, x1 + left, y1 + top) for x0, y0, x1, y1 in self._detect(part)]
+
+    def _detect(self, bgr: np.ndarray) -> list[tuple[int, int, int, int]]:
+        h, w = bgr.shape[:2]
+        scale = min(1.0, DET_WIDTHS[-1] / w, DET_HEIGHTS[-1] / h)
+        sw, sh = max(1, round(w * scale)), max(1, round(h * scale))
+        small = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA) if scale < 1 else bgr
+        canvas = np.zeros((_bucket(sh, DET_HEIGHTS), _bucket(sw, DET_WIDTHS), 3), np.uint8)
+        canvas[:sh, :sw] = small
+        # chuẩn hoá ảnh về [-1, 1] (như thư viện làm, nhưng nhanh hơn ~10 lần)
+        blob = cv2.dnn.blobFromImage(canvas, 1 / 127.5, mean=(127.5, 127.5, 127.5))
+        boxes, _ = self._det.postprocess_op(self._det.session(blob), canvas.shape[:2])
+        out = []
+        for q in boxes:
+            x0, y0 = q.min(axis=0) / scale
+            x1, y1 = q.max(axis=0) / scale
+            x0, y0, x1, y1 = max(0, int(x0)), max(0, int(y0)), min(w, int(x1 + 1)), min(h, int(y1 + 1))
+            if x1 - x0 >= 6 and y1 - y0 >= 6:
+                out.append((x0, y0, x1, y1))
+        return out
+
+    # ---- bước 2: đọc chữ
+    def _read_lines(self, crops: list[np.ndarray]) -> list[tuple[str, float]]:
+        from rapidocr.ch_ppocr_rec import TextRecInput
+
+        out: list[tuple[str, float]] = [("", 0.0)] * len(crops)
+        groups: dict[int, list[int]] = {}
+        for i, c in enumerate(crops):
+            groups.setdefault(_bucket(c.shape[1] * REC_HEIGHT / c.shape[0], REC_WIDTHS), []).append(i)
+        for width, idx in groups.items():
+            for k in range(0, len(idx), REC_BATCH):
+                part = idx[k:k + REC_BATCH]
+                batch = [np.full((REC_HEIGHT, width, 3), 127, np.uint8) for _ in range(REC_BATCH)]
+                for page, i in zip(batch, part):
+                    c = crops[i]
+                    cw = min(width, max(1, round(c.shape[1] * REC_HEIGHT / c.shape[0])))
+                    page[:, :cw] = cv2.resize(c, (cw, REC_HEIGHT), interpolation=cv2.INTER_LINEAR)
+                res = self._rec(TextRecInput(img=batch, return_word_box=False))
+                for i, text, score in zip(part, res.txts, res.scores):
+                    out[i] = (text, float(score))
+        self.lines_read += len(crops)
+        return out
+
+    async def recognize(self, img: Image.Image, ignore: LineFilter | None = None) -> list[Block]:
+        bgr = np.asarray(img.convert("RGB"))[:, :, ::-1]
+        boxes = self._find_lines(np.ascontiguousarray(bgr))
+        crops = [np.ascontiguousarray(bgr[y0:y1, x0:x1]) for x0, y0, x1, y1 in boxes]
+        thumbs = [_thumb(c) for c in crops]
+        known = [next((s for s in self._seen if _same_picture(s.thumb, t)), None) for t in thumbs]
+        new = [i for i, k in enumerate(known) if k is None]
+        for i, (text, score) in zip(new, self._read_lines([crops[i] for i in new]) if new else []):
+            known[i] = _Seen(thumbs[i], text, score)
+            self._seen.append(known[i])
+        # giữ những dòng đang thấy ở cuối danh sách, bỏ bớt dòng cũ nhất
+        used = {id(k) for k in known}
+        self._seen = ([s for s in self._seen if id(s) not in used] + [s for s in self._seen if id(s) in used])[-CACHE_SIZE:]
+
+        english = self.lang_tag.lower().startswith("en")
+        lines, skipped = [], []
+        for (x0, y0, x1, y1), k in zip(boxes, known):
+            text = k.text.strip()
+            if not text or k.score < MIN_SCORE:
+                continue
+            if english:
+                if any(ord(c) > 0x2E80 for c in text):  # hình vẽ bị đọc thành chữ Hán
+                    continue
+                text = fix_text(text)
+            if ignore and ignore.skip(text):
+                skipped.append((x0, y0, x1, y1))
+                continue
+            lines.append(_line(text, x0, y0, x1, y1))
+        self.skipped = skipped
+        return group_lines(lines)
+
+    def close(self) -> None:
+        self._det = self._rec = None
+        self._seen.clear()
+
+
+def _line(text: str, x0: int, y0: int, x1: int, y1: int) -> Line:
+    """Khung tìm được rộng hơn nét chữ thật -> thu lại cho sát chữ."""
+    h = y1 - y0
+    pad = 0.14 * h
+    return Line(text, x0 + pad, y0 + pad, max(1, x1 - x0 - 2 * pad), h - 2 * pad, [0.75 * h])

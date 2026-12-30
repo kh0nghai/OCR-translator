@@ -426,7 +426,7 @@ def _next_word_had_room(prev: Line, cur: Line, widest: float) -> bool:
 def _is_wrapped(prev: Line, cur: Line, column: list[Line], widest: float, is_list: bool) -> bool:
     """`cur` là phần tiếp của câu ở `prev` (bị ngắt vì hết chỗ)? Mặc định là KHÔNG."""
     a, b = prev.text.strip(), cur.text.strip()
-    if b[0] in "+-−–—•*·▪►✓" or a.endswith(":") or _letters(a) < 2 or _letters(b) < 2:
+    if b[0] in "+-−–—•*·▪►✓" or a.endswith(":") or (":" in a and ":" in b) or _letters(a) < 2 or _letters(b) < 2:
         return False
     long_line = len(a.split()) >= 4
     full = not _next_word_had_room(prev, cur, widest)
