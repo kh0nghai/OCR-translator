@@ -1,0 +1,14 @@
+mss>=10
+pillow>=11
+winrt-runtime>=3
+winrt-Windows.Foundation
+winrt-Windows.Foundation.Collections
+winrt-Windows.Globalization
+winrt-Windows.Graphics.Imaging
+winrt-Windows.Media.Ocr
+winrt-Windows.Storage.Streams
+pystray>=0.19
+ctranslate2>=4.5
+sentencepiece>=0.2
+huggingface_hub>=0.20
+pyspellchecker>=0.8
