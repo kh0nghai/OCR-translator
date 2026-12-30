@@ -24,7 +24,7 @@ import tkinter as tk
 import winreg
 from ctypes import wintypes
 from pathlib import Path
-from tkinter import colorchooser, messagebox, ttk
+from tkinter import colorchooser, messagebox
 
 # Phải bật DPI-aware trước khi tạo Tk để toạ độ Tk khớp với pixel thật của mss.
 try:
@@ -47,6 +47,7 @@ from ocr_engine import (
 )
 from ocr_select import READERS, create_ocr
 from translator import RateLimited, Translator, source_code
+from window import DEFAULT_HOTKEYS, ENGINES, HOTKEYS, MODES, TARGETS, TEXT_COLORS, THEMES, MainWindow
 
 APP_NAME = "Live Translate OCR"
 APP_DIR = Path(__file__).resolve().parent
@@ -57,29 +58,13 @@ RUN_VALUE = "LiveTranslateOCR"
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 
-TARGET_LANGS = {
-    "Tiếng Việt": "vi", "English": "en", "日本語": "ja", "한국어": "ko",
-    "中文(简体)": "zh-CN", "中文(繁體)": "zh-TW", "Français": "fr", "Deutsch": "de",
-    "Español": "es", "Русский": "ru", "ไทย": "th",
-}
-MODES = {"overlay": "Đè lên chữ gốc", "panel": "Khung riêng"}
-ENGINES = {"online": "Online (Google, dự phòng offline)", "offline": "Offline (trên máy)"}
-
-LOADS = {"light": "Nhẹ (ưu tiên FPS game)", "balanced": "Cân bằng", "fast": "Nhanh (tốn máy)"}
-TEXT_COLORS = {"game": "Giống chữ trong game", "bw": "Đen / trắng", "custom": "Tự chọn"}
 DEFAULT_COLORS = {"text_color": "game", "custom_color": "#ffe27a"}
 
 TRANSPARENT = "#ff00fe"
 BOX_BG = "#14181e"
 BOX_FG = "#ffffff"
 
-MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, MOD_NOREPEAT = 0x1, 0x2, 0x4, 0x8, 0x4000
-HOTKEY_ACTIONS = {"region": "Chọn vùng", "toggle": "Bắt đầu / dừng", "hide": "Ẩn / hiện bản dịch"}
-DEFAULT_HOTKEYS = {
-    "region": {"mods": MOD_CONTROL | MOD_ALT, "vk": ord("R"), "label": "Ctrl+Alt+R"},
-    "toggle": {"mods": MOD_CONTROL | MOD_ALT, "vk": ord("T"), "label": "Ctrl+Alt+T"},
-    "hide": {"mods": MOD_CONTROL | MOD_ALT, "vk": ord("H"), "label": "Ctrl+Alt+H"},
-}
+MOD_NOREPEAT = 0x4000
 
 
 # ---------------------------------------------------------------- Win32 helpers
@@ -166,7 +151,7 @@ class HotkeyThread(threading.Thread):
         self.app = app
         self.tid = 0
         self.ready = threading.Event()
-        self.ids = {i + 1: name for i, name in enumerate(HOTKEY_ACTIONS)}
+        self.ids = {i + 1: name for i, name in enumerate(HOTKEYS)}
 
     def _register(self) -> None:
         for hid in self.ids:
@@ -188,7 +173,7 @@ class HotkeyThread(threading.Thread):
         self.ready.set()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             if msg.message == self.WM_HOTKEY:
-                self.app.events.put(("action", self.ids.get(msg.wParam)))
+                self.app.events.put(("hotkey", self.ids.get(msg.wParam)))
             elif msg.message == self.WM_RELOAD:
                 self._register()
 
@@ -349,7 +334,11 @@ class OcrWorker(threading.Thread):
 
         def rest(ocr) -> float:
             """Số giây phải nghỉ để không dùng quá mức máy cho phép."""
-            return budget.pause(self.app.snapshot_config().get("load", "light"), getattr(ocr, "busy", 0.0))
+            shown = budget.share
+            wait = budget.pause(self.app.snapshot_config().get("load", "light"), getattr(ocr, "busy", 0.0))
+            if budget.share is not shown:
+                self.app.events.put(("usage", *budget.share))
+            return wait
 
         with mss.MSS() as sct:
             while not self.stop_event.is_set():
@@ -903,7 +892,7 @@ class RegionSelector:
 
     def _press(self, e):
         self.start = (e.x, e.y)
-        self.rect = self.canvas.create_rectangle(e.x, e.y, e.x, e.y, outline="#00e5ff", width=2, fill="white")
+        self.rect = self.canvas.create_rectangle(e.x, e.y, e.x, e.y, outline="#6ea8ff", width=2, fill="white")
 
     def _drag(self, e):
         if self.rect:
@@ -923,82 +912,6 @@ class RegionSelector:
     def _finish(self, region):
         self.win.destroy()
         self.on_done(region)
-
-
-class HotkeyDialog:
-    """Hộp thoại đổi phím tắt: bấm vào ô rồi nhấn tổ hợp phím mới."""
-    MODIFIER_VKS = {0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5}
-
-    def __init__(self, app: "App"):
-        self.app = app
-        self.values = {k: dict(v) for k, v in app.cfg["hotkeys"].items()}
-        self.win = tk.Toplevel(app.root)
-        self.win.title("Phím tắt")
-        self.win.attributes("-topmost", True)
-        self.win.resizable(False, False)
-        self.win.transient(app.root)
-        f = ttk.Frame(self.win, padding=12)
-        f.pack(fill="both", expand=True)
-        ttk.Label(f, text="Bấm vào ô rồi nhấn tổ hợp phím mới (cần Ctrl / Alt / Shift / Win).",
-                  foreground="#555").grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        self.vars = {}
-        for r, (name, label) in enumerate(HOTKEY_ACTIONS.items(), start=1):
-            ttk.Label(f, text=label + ":").grid(row=r, column=0, sticky="w", pady=3, padx=(0, 10))
-            var = tk.StringVar(value=self.values[name]["label"])
-            e = ttk.Entry(f, textvariable=var, width=22, justify="center")
-            e.grid(row=r, column=1, sticky="ew")
-            e.bind("<KeyPress>", lambda ev, n=name: self._capture(ev, n))
-            self.vars[name] = var
-        bf = ttk.Frame(f)
-        bf.grid(row=5, column=0, columnspan=2, sticky="e", pady=(10, 0))
-        ttk.Button(bf, text="Mặc định", command=self._defaults).pack(side="left", padx=4)
-        ttk.Button(bf, text="Huỷ", command=self.win.destroy).pack(side="left", padx=4)
-        ttk.Button(bf, text="Lưu", command=self._save).pack(side="left")
-        self.win.grab_set()
-
-    @staticmethod
-    def _down(vk: int) -> bool:
-        return bool(user32.GetAsyncKeyState(vk) & 0x8000)
-
-    def _capture(self, ev, name):
-        vk = ev.keycode
-        if vk in self.MODIFIER_VKS:
-            return "break"
-        mods, parts = 0, []
-        if self._down(0x11):
-            mods |= MOD_CONTROL; parts.append("Ctrl")
-        if self._down(0x12):
-            mods |= MOD_ALT; parts.append("Alt")
-        if self._down(0x10):
-            mods |= MOD_SHIFT; parts.append("Shift")
-        if self._down(0x5B) or self._down(0x5C):
-            mods |= MOD_WIN; parts.append("Win")
-        if not mods:
-            self.vars[name].set("Cần thêm Ctrl/Alt/Shift/Win")
-            return "break"
-        if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
-            key = chr(vk)
-        elif 0x70 <= vk <= 0x87:
-            key = f"F{vk - 0x6F}"
-        else:
-            key = ev.keysym.capitalize()
-        label = "+".join(parts + [key])
-        self.values[name] = {"mods": mods, "vk": vk, "label": label}
-        self.vars[name].set(label)
-        return "break"
-
-    def _defaults(self):
-        self.values = {k: dict(v) for k, v in DEFAULT_HOTKEYS.items()}
-        for name, var in self.vars.items():
-            var.set(self.values[name]["label"])
-
-    def _save(self):
-        combos = [(v["mods"], v["vk"]) for v in self.values.values()]
-        if len(set(combos)) != len(combos):
-            messagebox.showwarning("Phím tắt", "Hai chức năng đang dùng trùng một tổ hợp phím.", parent=self.win)
-            return
-        self.app.set_hotkeys(self.values)
-        self.win.destroy()
 
 
 # ---------------------------------------------------------------- main app
@@ -1024,7 +937,7 @@ class App:
         self.cfg = {
             "region": None, "ocr_lang": "en-US" if "en-US" in self.ocr_langs else self.ocr_langs[0],
             "target": "vi", "mode": "overlay", "interval": 700, "opacity": 1.0,
-            "show_orig": False, "panel_geometry": None, "auto_color": True, **DEFAULT_COLORS, "load": "light",
+            "show_orig": False, "panel_geometry": None, "auto_color": True, **DEFAULT_COLORS, "load": "light", "theme": "dark",
             "ignore_stats": True, "ignore_words": "", "progressive": True, "reader": "auto",
             "close_to_tray": True, "mymemory_email": "", "engine": "online", "offline_unload_minutes": 5,
             "hotkeys": {k: dict(v) for k, v in DEFAULT_HOTKEYS.items()},
@@ -1032,8 +945,10 @@ class App:
         self._load_config()
         self.translator = Translator(self.cfg["mymemory_email"], self.cfg["engine"])
         self.downloading = False
-
-        self._build_ui()
+        self.startup = startup_enabled()
+        self.status = ""
+        self.usage: tuple[float, float] | None = None  # (phần CPU cả máy, phần GPU) app đang dùng
+        self.window = MainWindow(self.root, self, _box_colors)
         self.overlay = OverlayWindow(self.root)
         self.panel = PanelWindow(self.root, self)
         self.root.update_idletasks()
@@ -1058,10 +973,12 @@ class App:
                 self.cfg["region"] = tuple(self.cfg["region"])
             if self.cfg["ocr_lang"] not in self.ocr_langs:
                 self.cfg["ocr_lang"] = self.ocr_langs[0]
-            if self.cfg.get("load") not in list(LEVELS):
-                self.cfg["load"] = "light"
-            if self.cfg["text_color"] not in list(TEXT_COLORS):
-                self.cfg["text_color"] = DEFAULT_COLORS["text_color"]
+            for key, allowed, default in (  # giá trị hỏng trong file thì quay về mặc định
+                    ("load", LEVELS, "light"), ("text_color", TEXT_COLORS, "game"), ("theme", THEMES, "dark"),
+                    ("mode", MODES, "overlay"), ("engine", ENGINES, "online"), ("reader", READERS, "auto"),
+                    ("target", TARGETS, "vi")):
+                if self.cfg.get(key) not in list(allowed):
+                    self.cfg[key] = default
             if not re.fullmatch("#[0-9a-fA-F]{6}", str(self.cfg["custom_color"])):
                 self.cfg["custom_color"] = DEFAULT_COLORS["custom_color"]
             hk = {k: dict(v) for k, v in DEFAULT_HOTKEYS.items()}
@@ -1087,188 +1004,37 @@ class App:
     def hk_label(self, name: str) -> str:
         return self.cfg["hotkeys"][name]["label"]
 
-    # ---- UI
-    def _build_ui(self):
-        style = ttk.Style(self.root)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        f = ttk.Frame(self.root, padding=12)
-        f.pack(fill="both", expand=True)
-        f.columnconfigure(1, weight=1)
+    # ---- cửa sổ chính gọi tới
+    def say(self, text: str) -> None:
+        self.status = text
+        self.window.refresh_status()
 
-        ttk.Label(f, text="Vùng:").grid(row=0, column=0, sticky="w", pady=3)
-        self.region_var = tk.StringVar(value=self._region_text())
-        ttk.Label(f, textvariable=self.region_var, width=26).grid(row=0, column=1, sticky="w")
-        ttk.Button(f, text="Chọn vùng", command=self.select_region).grid(row=0, column=2, sticky="ew", padx=(6, 0))
-
-        ttk.Label(f, text="Chữ gốc (OCR):").grid(row=1, column=0, sticky="w", pady=3)
-        self.ocr_var = tk.StringVar(value=self.cfg["ocr_lang"])
-        cb = ttk.Combobox(f, textvariable=self.ocr_var, values=self.ocr_langs, state="readonly", width=24)
-        cb.grid(row=1, column=1, columnspan=2, sticky="ew")
-        cb.bind("<<ComboboxSelected>>", lambda e: (self._set("ocr_lang", self.ocr_var.get()), self._pair_changed()))
-
-        ttk.Label(f, text="Bộ đọc chữ:").grid(row=2, column=0, sticky="w", pady=3)
-        self.reader_var = tk.StringVar(value=READERS.get(self.cfg["reader"], READERS["auto"]))
-        cb = ttk.Combobox(f, textvariable=self.reader_var, values=list(READERS.values()), state="readonly", width=24)
-        cb.grid(row=2, column=1, columnspan=2, sticky="ew")
-        cb.bind("<<ComboboxSelected>>", lambda e: self._set(
-            "reader", next(k for k, v in READERS.items() if v == self.reader_var.get())))
-
-        ttk.Label(f, text="Dịch sang:").grid(row=3, column=0, sticky="w", pady=3)
-        names = list(TARGET_LANGS)
-        cur = next((n for n, c in TARGET_LANGS.items() if c == self.cfg["target"]), names[0])
-        self.target_var = tk.StringVar(value=cur)
-        cb = ttk.Combobox(f, textvariable=self.target_var, values=names, state="readonly", width=24)
-        cb.grid(row=3, column=1, columnspan=2, sticky="ew")
-        cb.bind("<<ComboboxSelected>>", lambda e: (self._set("target", TARGET_LANGS[self.target_var.get()]),
-                                                     self._pair_changed()))
-
-        ttk.Label(f, text="Dịch bằng:").grid(row=4, column=0, sticky="w", pady=3)
-        self.engine_var = tk.StringVar(value=ENGINES[self.cfg["engine"]])
-        cb = ttk.Combobox(f, textvariable=self.engine_var, values=list(ENGINES.values()),
-                          state="readonly", width=24)
-        cb.grid(row=4, column=1, sticky="ew")
-        cb.bind("<<ComboboxSelected>>", lambda e: self._engine_changed())
-        self.model_btn = ttk.Button(f, command=self.download_model)
-        self.model_btn.grid(row=4, column=2, sticky="ew", padx=(6, 0))
-        self._refresh_model_btn()
-
-        ttk.Label(f, text="Hiển thị:").grid(row=5, column=0, sticky="w", pady=3)
-        self.mode_var = tk.StringVar(value=self.cfg["mode"])
-        mf = ttk.Frame(f)
-        mf.grid(row=5, column=1, columnspan=2, sticky="w")
-        for key, label in MODES.items():
-            ttk.Radiobutton(mf, text=label, value=key, variable=self.mode_var,
-                            command=self._mode_changed).pack(side="left", padx=(0, 10))
-
-        ttk.Label(f, text="Mức dùng máy:").grid(row=6, column=0, sticky="w", pady=3)
-        self.load_var = tk.StringVar(value=LOADS[self.cfg["load"]])
-        cb = ttk.Combobox(f, textvariable=self.load_var, values=list(LOADS.values()), state="readonly", width=24)
-        cb.grid(row=6, column=1, columnspan=2, sticky="ew")
-        cb.bind("<<ComboboxSelected>>", lambda e: self._set(
-            "load", next(k for k, v in LOADS.items() if v == self.load_var.get())))
-
-        ttk.Label(f, text="Chu kỳ (ms):").grid(row=7, column=0, sticky="w", pady=3)
-        self.interval_var = tk.IntVar(value=self.cfg["interval"])
-        sp = ttk.Spinbox(f, from_=200, to=5000, increment=100, textvariable=self.interval_var, width=8,
-                         command=self._interval_changed)
-        sp.grid(row=7, column=1, sticky="w")
-        sp.bind("<FocusOut>", lambda e: self._interval_changed())
-
-        ttk.Label(f, text="Độ mờ:").grid(row=8, column=0, sticky="w", pady=3)
-        self.opacity_var = tk.DoubleVar(value=self.cfg["opacity"])
-        ttk.Scale(f, from_=0.4, to=1.0, variable=self.opacity_var,
-                  command=lambda v: (self._set("opacity", round(float(v), 2)), self._redraw())
-                  ).grid(row=8, column=1, columnspan=2, sticky="ew")
-
-        self.color_var = tk.BooleanVar(value=self.cfg["auto_color"])
-        ttk.Checkbutton(f, text="Màu nền giống chữ gốc (chế độ đè)", variable=self.color_var,
-                        command=lambda: (self._set("auto_color", self.color_var.get()), self._redraw())
-                        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=(3, 0))
-
-        ttk.Label(f, text="Màu chữ dịch:").grid(row=10, column=0, sticky="w", pady=3)
-        self.ink_var = tk.StringVar(value=TEXT_COLORS[self.cfg["text_color"]])
-        cb = ttk.Combobox(f, textvariable=self.ink_var, values=list(TEXT_COLORS.values()), state="readonly", width=24)
-        cb.grid(row=10, column=1, sticky="ew")
-        cb.bind("<<ComboboxSelected>>", lambda e: self._set_text_color(
-            next(k for k, v in TEXT_COLORS.items() if v == self.ink_var.get())))
-        self.ink_btn = tk.Button(f, text="Chọn màu...", relief="groove", command=self._pick_color)
-        self.ink_btn.grid(row=10, column=2, sticky="ew", padx=(6, 0))
-        self._set_text_color(self.cfg["text_color"])
-
-        self.orig_var = tk.BooleanVar(value=self.cfg["show_orig"])
-        ttk.Checkbutton(f, text="Hiện cả chữ gốc (khung riêng)", variable=self.orig_var,
-                        command=lambda: (self._set("show_orig", self.orig_var.get()), self._redraw())
-                        ).grid(row=11, column=0, columnspan=3, sticky="w")
-
-        self.stats_var = tk.BooleanVar(value=self.cfg["ignore_stats"])
-        ttk.Checkbutton(f, text="Bỏ qua thông số FPS / ping / ms / mã số", variable=self.stats_var,
-                        command=lambda: self._set("ignore_stats", self.stats_var.get())
-                        ).grid(row=12, column=0, columnspan=3, sticky="w")
-        ttk.Label(f, text="Bỏ qua dòng có:").grid(row=13, column=0, sticky="w", pady=3)
-        self.words_var = tk.StringVar(value=self.cfg["ignore_words"])
-        we = ttk.Entry(f, textvariable=self.words_var)
-        we.grid(row=13, column=1, columnspan=2, sticky="ew")
-        we.bind("<FocusOut>", lambda e: self._set("ignore_words", self.words_var.get()))
-        we.bind("<Return>", lambda e: self._set("ignore_words", self.words_var.get()))
-
-        self.prog_var = tk.BooleanVar(value=self.cfg["progressive"])
-        ttk.Checkbutton(f, text="Dịch dần khi chữ đang chạy (cần mô hình offline)", variable=self.prog_var,
-                        command=lambda: self._set("progressive", self.prog_var.get())
-                        ).grid(row=14, column=0, columnspan=3, sticky="w")
-
-        ttk.Separator(f).grid(row=15, column=0, columnspan=3, sticky="ew", pady=8)
-
-        self.tray_var = tk.BooleanVar(value=self.cfg["close_to_tray"])
-        ttk.Checkbutton(f, text="Đóng / thu nhỏ → xuống khay hệ thống", variable=self.tray_var,
-                        command=lambda: self._set("close_to_tray", self.tray_var.get())
-                        ).grid(row=16, column=0, columnspan=2, sticky="w")
-        ttk.Button(f, text="Phím tắt...", command=lambda: HotkeyDialog(self)).grid(
-            row=16, column=2, rowspan=2, sticky="nsew", padx=(6, 0))
-
-        self.startup_var = tk.BooleanVar(value=startup_enabled())
-        ttk.Checkbutton(f, text="Chạy cùng Windows (ẩn dưới khay)", variable=self.startup_var,
-                        command=self._startup_changed).grid(row=17, column=0, columnspan=2, sticky="w")
-
-        self.start_btn = ttk.Button(f, command=self.toggle)
-        self.start_btn.grid(row=18, column=0, columnspan=3, sticky="ew", pady=(10, 4))
-
-        self.status_var = tk.StringVar()
-        ttk.Label(f, textvariable=self.status_var, foreground="#555", wraplength=340).grid(
-            row=19, column=0, columnspan=3, sticky="w")
-        self._refresh_labels()
-
-    def _refresh_labels(self):
-        running = self.worker is not None
-        self.start_btn.configure(
-            text=("■  Dừng" if running else "▶  Bắt đầu") + f"  ({self.hk_label('toggle')})")
-        if not running:
-            self.status_var.set(f"{self.hk_label('region')} chọn vùng • {self.hk_label('hide')} ẩn/hiện")
-
-    def _region_text(self):
-        r = self.cfg["region"]
-        return f"{r[2]}×{r[3]} tại ({r[0]}, {r[1]})" if r else "(chưa chọn)"
-
-    def _interval_changed(self):
-        try:
-            self._set("interval", max(200, int(self.interval_var.get())))
-        except (tk.TclError, ValueError):
-            pass
-
-    def _mode_changed(self):
-        self._set("mode", self.mode_var.get())
-        self._redraw()
+    def change(self, key: str, value) -> None:
+        """Người dùng vừa đổi một cài đặt."""
+        if key == "startup":
+            self._change_startup(value)
+            return
+        self._set(key, value)
+        if key == "engine":
+            self._engine_changed(value)
+        elif key in ("ocr_lang", "target") and self.cfg["engine"] == "offline" and self.worker:
+            self._preload_model()
+        elif key in ("mode", "opacity", "auto_color", "text_color", "custom_color", "show_orig"):
+            self._redraw()
 
     # ---- mô hình offline (QuickMT cho Anh→Việt, NLLB cho cặp khác)
     def _pair(self) -> tuple[str, str]:
         return source_code(self.cfg["ocr_lang"]), self.cfg["target"]
 
-    def _missing_model(self):
+    def missing_model(self):
         """Mô hình offline tốt nhất cho cặp ngôn ngữ hiện tại nhưng chưa tải (hoặc None)."""
         m = self.translator.offline.best(*self._pair())
         return m if m and not m.ready() else None
 
-    def _refresh_model_btn(self):
-        m = self._missing_model()
-        if self.downloading:
-            return
-        if m:
-            self.model_btn.configure(state="normal", text=f"Tải {m.name} ({m.size_mb} MB)")
-            self.model_btn.grid()
-        else:
-            self.model_btn.grid_remove()
-
-    def _pair_changed(self):
-        self._refresh_model_btn()
-        if self.cfg["engine"] == "offline" and self.worker:
-            self._preload_model()
-
-    def _engine_changed(self):
-        engine = next(k for k, v in ENGINES.items() if v == self.engine_var.get())
-        self._set("engine", engine)
+    def _engine_changed(self, engine: str):
         self.translator.engine = engine
         if engine == "offline":
-            m = self._missing_model()
+            m = self.missing_model()
             if m is None:
                 if self.worker:
                     self._preload_model()
@@ -1291,12 +1057,12 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def download_model(self):
-        m = self._missing_model()
+        m = self.missing_model()
         if self.downloading or m is None:
             return
         self.downloading = True
-        self.model_btn.configure(state="disabled", text="Đang tải...")
-        self.status_var.set(f"Đang tải mô hình {m.name} (~{m.size_mb} MB), có thể mất vài phút...")
+        self.window.draw()
+        self.say(f"Đang tải mô hình {m.name} (~{m.size_mb} MB), có thể mất vài phút...")
 
         def work():
             try:
@@ -1308,11 +1074,11 @@ class App:
 
     def _model_downloaded(self, error):
         self.downloading = False
-        self._refresh_model_btn()
+        self.window.draw()
         if error:
-            self.status_var.set(f"Tải mô hình lỗi: {error}")
+            self.say(f"Tải mô hình lỗi: {error}")
             return
-        self.status_var.set("Đã tải xong mô hình offline")
+        self.say("Đã tải xong mô hình offline")
         if self.cfg["engine"] == "offline" and self.worker:
             self._preload_model()
 
@@ -1331,18 +1097,18 @@ class App:
             threading.Thread(target=work, daemon=True).start()
         self.root.after(10_000, self._memory_tick)
 
-    def _startup_changed(self):
+    def _change_startup(self, on: bool):
         try:
-            set_startup(self.startup_var.get())
+            set_startup(on)
         except OSError as e:
-            self.startup_var.set(startup_enabled())
             messagebox.showerror(APP_NAME, f"Không ghi được registry: {e}", parent=self.root)
+        self.startup = startup_enabled()
 
     def set_hotkeys(self, hotkeys: dict):
         self._set("hotkeys", hotkeys)
         self.hotkeys.reload()
         self._save_config()
-        self._refresh_labels()
+        self.window.draw()
         if self.tray:
             self.tray.update_menu()
 
@@ -1402,7 +1168,7 @@ class App:
             self.root.deiconify()
         if region:
             self._set("region", region)
-            self.region_var.set(self._region_text())
+            self.window.draw()
             self.last_result = None
             self.overlay.hide()
             self._save_config()
@@ -1417,8 +1183,8 @@ class App:
             self.worker = None
             self.overlay.hide()
             self.last_result = None
-            self._refresh_labels()
-            self.status_var.set("Đã dừng")
+            self.usage, self.status = None, "Đã dừng"
+            self.window.draw()
             self.root.after(1500, trim_memory)
         else:
             if not self.cfg["region"]:
@@ -1428,8 +1194,8 @@ class App:
             self.worker.start()
             if self.cfg["engine"] == "offline":
                 self._preload_model()
-            self._refresh_labels()
-            self.status_var.set("Đang chạy...")
+            self.status = "Đang khởi động..."
+            self.window.draw()
         if self.tray:
             self.tray.update_menu()
 
@@ -1441,19 +1207,11 @@ class App:
         else:
             self._redraw()
 
-    def _set_text_color(self, mode: str, color: str | None = None):
-        if color:
-            self._set("custom_color", color)
-        self._set("text_color", mode)
-        self.ink_var.set(TEXT_COLORS[mode])
-        custom = self.cfg["custom_color"]
-        self.ink_btn.configure(bg=custom, fg=readable("#000000", custom))
-        self._redraw()
-
-    def _pick_color(self):
+    def pick_color(self):
         color = colorchooser.askcolor(self.cfg["custom_color"], parent=self.root, title="Màu chữ dịch")[1]
         if color:  # None = bấm Huỷ
-            self._set_text_color("custom", color)
+            self.change("custom_color", color)
+            self.window.draw()
 
     def _redraw(self):
         if self.hidden or not self.last_result or not self.worker:
@@ -1480,17 +1238,22 @@ class App:
                     _, blocks, trans, ms, provider = ev
                     if self.worker:
                         self.last_result = (blocks, trans)
-                        self.status_var.set(f"{len(blocks)} đoạn • {ms:.0f} ms"
-                                            + (f" • {provider}" if provider else ""))
+                        self.say((f"{len(blocks)} đoạn chữ trên màn hình" if blocks else "Chưa thấy chữ cần dịch")
+                                 + (f"\n{provider}" if provider.startswith("Google tạm") else ""))
                         self._redraw()
                 elif ev[0] == "error":
                     if self.worker:
-                        self.status_var.set("Lỗi: " + ev[1])
+                        self.say("Lỗi: " + ev[1])
+                elif ev[0] == "usage":
+                    self.usage = ev[1:]
+                    self.window.refresh_status()
+                elif ev[0] == "hotkey" and self.window.capture:  # đang đổi phím mà nhấn trúng phím đang dùng
+                    self.window.take_hotkey(self.cfg["hotkeys"][ev[1]])
                 elif ev[0] == "model":
                     self._model_downloaded(ev[1])
                 elif ev[0] == "status":
-                    self.status_var.set(ev[1])
-                elif ev[0] == "action" and ev[1] in actions:
+                    self.say(ev[1])
+                elif ev[0] in ("action", "hotkey") and ev[1] in actions:
                     actions[ev[1]]()
                     if ev[1] == "quit":
                         return
@@ -1503,11 +1266,12 @@ class App:
             self.worker.stop_event.set()
         if self.panel.placed and self.panel.win.state() != "withdrawn":
             self.cfg["panel_geometry"] = self.panel.win.geometry()
-        self._interval_changed()
         self._save_config()
         self.translator.save()
         if self.tray:
             self.tray.stop()
+        for job in self.root.tk.splitlist(self.root.tk.call("after", "info")):
+            self.root.after_cancel(job)
         self.root.destroy()
 
     def run(self):

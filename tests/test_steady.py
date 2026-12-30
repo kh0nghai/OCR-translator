@@ -95,6 +95,8 @@ class MovingBackgroundTests(unittest.TestCase):
         worker._cached = lambda *a: True
         worker._translate_blocks = lambda blks, *a, **k: [b.text for b in blks]
         worker.app = type("App", (), {"cfg": {"progressive": False}})()
+        OCR._seen.clear()  # bộ đọc dùng chung: chữ nhớ từ test khác làm lệch mốc so sánh
+        OCR._shown.clear()
         cls.scans, blocks, trans, cls.reads = [], [], [], []
         # đồng hồ giả: dòng đọc chắc được nghỉ theo giây, máy nhanh hay chậm cũng phải ra cùng kết quả
         clock = [1000.0]

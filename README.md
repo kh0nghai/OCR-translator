@@ -9,13 +9,13 @@ Chọn một vùng màn hình (game, video, PDF, manga...), app tự đọc ch�
   - **QuickMT en→vi** (~200 MB, RAM ~250 MB, ~130 ms/câu trên 1 luồng CPU) cho Anh→Việt. Giấy phép CC-BY-4.0.
   - **Meta NLLB-200 600M** (~650 MB, RAM ~700 MB, ~0.4–0.7 s/câu) cho các cặp khác (Nhật/Trung/Hàn… → Việt). Giấy phép CC-BY-NC-4.0 (phi thương mại).
   
-  Nút "Tải …" hiện ra khi cặp ngôn ngữ đang chọn chưa có mô hình. Ở chế độ Online, khi Google báo 429 app tự chuyển sang mô hình offline (nếu đã tải).
+  Nút "Tải mô hình …" (trang Dịch) hiện ra khi cặp ngôn ngữ đang chọn chưa có mô hình. Ở chế độ Online, khi Google báo 429 app tự chuyển sang mô hình offline (nếu đã tải).
 - **Tiết kiệm RAM**: đọc chữ bằng GPU ~110 MB, dịch offline Anh→Việt thêm ~250 MB. Mô hình offline chỉ được nạp khi cần và tự gỡ khỏi RAM sau 30 giây kể từ lúc dừng dịch, hoặc sau 5 phút không có chữ mới khi đang chạy (đổi bằng `"offline_unload_minutes"` trong `config.json`, `0` = không bao giờ gỡ).
 - Bản dịch được cache vào `translation_cache.json`: câu đã gặp không phải gọi mạng lại, kể cả lần chạy sau.
-- **Nhường máy cho game**: màn hình đứng yên thì không đọc lại; cảnh động thì chỉ đọc lại dòng thật sự đổi; lúc chờ GPU thì CPU ngủ; không có gì để dịch thì lớp phủ ẩn hẳn. App chạy ở mức ưu tiên dưới game và có trần: ô "Mức dùng máy" = Nhẹ (mặc định, trung bình tối đa ~4% CPU cả máy và ~10% GPU), Cân bằng (gấp đôi, bản dịch hiện nhanh hơn trong cảnh động) hoặc Nhanh (không giới hạn). Xem `budget.py`.
+- **Nhường máy cho game**: màn hình đứng yên thì không đọc lại; cảnh động thì chỉ đọc lại dòng thật sự đổi; lúc chờ GPU thì CPU ngủ; không có gì để dịch thì lớp phủ ẩn hẳn. App chạy ở mức ưu tiên dưới game và có trần: trang Hiệu năng, "Mức dùng máy" = Nhẹ (mặc định, trung bình tối đa ~4% CPU cả máy và ~10% GPU), Cân bằng (gấp đôi, bản dịch hiện nhanh hơn trong cảnh động) hoặc Nhanh (không giới hạn). Xem `budget.py`.
 - Chỉ OCR lại khi ảnh trong vùng thay đổi. Mỗi đoạn chữ được xét riêng: đoạn nào giữ nguyên ≥ 0.35 s thì dịch ngay (popup vật phẩm hiện bản dịch sau ~1 s), đoạn đang thay đổi (chữ đang chạy, ô FPS/ping nhảy số) chờ riêng, không bắt cả màn hình chờ theo.
 - Câu chỉ khác nhau ở con số ("absorb 75 damage" / "absorb 100 damage") dùng lại bản dịch và thay số mới, không tốn thêm lượt dịch. Đoạn chỉ có số/ký hiệu, hoặc bản dịch giống hệt chữ gốc, thì không che lên.
-- **Bỏ qua thông số** (bật sẵn, ô "Bỏ qua thông số FPS / ping / ms / mã số"): các dòng như `FPS 60`, `ping 46ms`, `loss 0/0`, `choke 0/0`, dòng toàn số/mã không bị dịch, không bị che, và số nhảy ở đó cũng không làm app quét lại. Chữ "PING" đứng riêng (phím trong game) vẫn được dịch. Ô "Bỏ qua dòng có" để tự thêm từ khoá, cách nhau dấu phẩy (vd `Kills, Accuracy`).
+- **Bỏ qua thông số** (bật sẵn, trang Dịch, "Bỏ qua số và thông số"): các dòng như `FPS 60`, `ping 46ms`, `loss 0/0`, `choke 0/0`, dòng toàn số/mã không bị dịch, không bị che, và số nhảy ở đó cũng không làm app quét lại. Chữ "PING" đứng riêng (phím trong game) vẫn được dịch. Ô "Bỏ qua dòng có từ" để tự thêm từ khoá, cách nhau dấu phẩy (vd `Kills, Accuracy`).
 - **Font viết tay/pixel** (Terraria…): sửa lỗi OCR vặt bằng từ điển tiếng Anh offline (`dupli cation` → `duplication`, `V-esearch` → `Research`), không đụng vào tên riêng. Xem `text_fix.py`.
 - **Dịch dần khi chữ đang chạy** (bật sẵn, cần mô hình offline): game hiện chữ từng ký tự (visual novel…) thì bản dịch tạm hiện ngay trong lúc chữ chạy và cập nhật theo, khi chữ chạy xong mới dịch bản chính thức thay thế.
 - **Chữ trắng có viền trên nền sáng/hoa văn** (hộp thoại visual novel): nếu lần đọc đầu bị hoa văn nền làm rối (chấm bi bị đọc thành `oooo`), app đọc thêm một lượt trên ảnh chỉ giữ chữ trắng. Lượt này tự tắt khi không giúp ích, nên không tốn CPU ở game khác.
@@ -23,7 +23,8 @@ Chọn một vùng màn hình (game, video, PDF, manga...), app tự đọc ch�
 - Bỏ qua lỗi OCR vặt (vd `traveler` ↔ `traveIer`, `Game` ↔ `Garne`): không dịch lại, không vẽ lại. Số phải khớp hệt (`HP 100` → `HP 99` vẫn cập nhật).
 - Chữ gốc di chuyển (cuộn, nhân vật đi, camera lia…) thì khung dịch trượt mượt theo (60 khung/giây, có đoán trước theo vận tốc); lúc đó app tạm quét nhanh ~12 lần/giây, chữ dừng thì về nhịp thường.
 - Bản dịch tự thu nhỏ font cho vừa khung chữ gốc và dùng màu nền lấy từ chỗ đang che.
-- **Màu chữ dịch** giống màu chữ trong game (tên vật phẩm, dòng cảnh báo, mục menu đang chọn…), kể cả chữ có viền; màu quá chìm so với nền thì được làm sáng/tối thêm cho dễ đọc. Đổi ở ô "Màu chữ dịch": giống game / đen–trắng / tự chọn. Mỗi khung dịch chỉ có một màu.
+- **Màu chữ dịch** giống màu chữ trong game (tên vật phẩm, dòng cảnh báo, mục menu đang chọn…), kể cả chữ có viền; màu quá chìm so với nền thì được làm sáng/tối thêm cho dễ đọc. Đổi ở trang Hiển thị, "Màu chữ": Giống game / Đen trắng / Tự chọn. Mỗi khung dịch chỉ có một màu.
+- **Cửa sổ chính** (`window.py`, tự vẽ bằng tkinter + Pillow, không cần thư viện giao diện): cột trái luôn có vùng dịch, trạng thái, CPU/GPU app đang dùng và nút Bắt đầu/Dừng; bên phải là 4 trang Dịch, Hiển thị (có cảnh xem thử), Hiệu năng, Ứng dụng. Có màu tối và sáng, dùng được bằng bàn phím (Tab, Space, mũi tên, Esc).
 - Icon khay hệ thống (đóng/thu nhỏ → xuống khay), đổi phím tắt trong app, tuỳ chọn chạy cùng Windows. Chỉ chạy 1 bản cùng lúc.
 
 ## Chạy
@@ -34,7 +35,7 @@ Nhấp đúp `run.bat` (lần đầu tự tạo `.venv` và cài thư viện), h
 .venv\Scripts\python.exe app.py
 ```
 
-## Phím tắt (toàn cục, đổi được qua nút "Phím tắt...")
+## Phím tắt (toàn cục, đổi được ở trang Ứng dụng)
 
 | Phím | Chức năng |
 |---|---|
