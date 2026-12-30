@@ -156,6 +156,9 @@ def fix_text(text: str) -> str:
     if _frequencies() is None:
         return text
     words = []
+    # "MaybeIshouldjust": chữ I viết hoa kẹt giữa một từ lạ
+    text = " ".join(re.sub(r"(?<=[a-z]{2})I(?=[a-z]{2})", " I ", w) if not _freq(_core(w) or w) else w
+                    for w in text.split(" "))
     for w in text.split(" "):
         core = _core(w)
         words.append(w.replace(core, _split_glued(core), 1) if core else w)

@@ -35,7 +35,8 @@ import mss
 import pystray
 from PIL import Image, ImageChops, ImageDraw, ImageStat, ImageTk
 
-from ocr_engine import Block, LineFilter, WindowsOcr, available_languages, sample_colors, similar_text
+from ocr_engine import Block, LineFilter, available_languages, sample_colors, similar_text
+from ocr_select import READERS, create_ocr
 from translator import RateLimited, Translator, source_code
 
 APP_NAME = "Live Translate OCR"
@@ -252,7 +253,7 @@ class OcrWorker(threading.Thread):
 
     def run(self) -> None:
         loop = asyncio.new_event_loop()
-        ocr: WindowsOcr | None = None
+        ocr = reader = None  # reader: lựa chọn bộ đọc đang dùng
         ref_gray = None  # ảnh xám ở lần OCR gần nhất
         last_ocr = 0.0
         noisy = False   # ảnh hay đổi nhưng chữ thì không (nền động)
@@ -269,8 +270,13 @@ class OcrWorker(threading.Thread):
                 try:
                     if cfg["region"] is None:
                         raise RuntimeError("Chưa chọn vùng")
-                    if ocr is None or ocr.lang_tag != cfg["ocr_lang"]:
-                        ocr = WindowsOcr(cfg["ocr_lang"])
+                    if ocr is None or (ocr.lang_tag, reader) != (cfg["ocr_lang"], cfg["reader"]):
+                        if ocr is not None and hasattr(ocr, "close"):
+                            ocr.close()
+                        self.app.events.put(("status", "Đang nạp bộ đọc chữ..."))
+                        ocr, note = create_ocr(cfg["ocr_lang"], cfg["reader"])
+                        reader = cfg["reader"]
+                        self.app.events.put(("status", note or "Đang chạy..."))
                     cfg_key = (cfg["region"], cfg["ocr_lang"], cfg["target"])
                     if cfg_key != last_cfg:  # đổi vùng/ngôn ngữ -> làm lại từ đầu
                         ref_gray, prev_blocks, prev_trans, last_cfg = None, [], [], cfg_key
@@ -363,6 +369,8 @@ class OcrWorker(threading.Thread):
                 else:
                     period = cfg["interval"] / 1000
                 self.stop_event.wait(max(0.01, period - elapsed))
+        if ocr is not None and hasattr(ocr, "close"):
+            ocr.close()  # trả lại bộ nhớ GPU
         loop.close()
 
     def _track_step(self, sct, loop, ocr, line_filter, cfg, movers, prev_blocks, prev_trans, src, t0):
@@ -605,12 +613,16 @@ class OverlayWindow:
                 below = min(below, oy - y - 3)
         return max(right, bw), max(below, bh)
 
-    def _fit_text(self, item, text_x, bw, bh, em, free_w, free_h, single_line) -> None:
+    def _fit_text(self, item, text_x, bw, bh, em, free_w, free_h, single_line, column_w=0) -> None:
         """Giữ cỡ chữ ngang chữ gốc; khung được nới vào chỗ trống trước (rộng thêm, cao thêm
         khoảng 1 dòng nhưng không lấn sang chữ khác), chỉ khi vẫn tràn mới thu nhỏ dần chữ
         (tối thiểu 70% cỡ gốc)."""
         c = self.canvas
-        if single_line:
+        if single_line and column_w:
+            # một dòng trong tooltip/menu: rộng tối đa bằng dòng dài nhất của cột, để không tràn ra ngoài
+            widths = [bw, max(bw, min(free_w, column_w))]
+            max_h = max(bh * 1.2, min(free_h, bh + em * 0.5))
+        elif single_line:
             # nhãn 1 dòng (Passive, Rebuke…): được kéo rộng nếu bên cạnh còn chỗ trống
             widths = [bw, min(free_w, bw * 1.5), min(free_w, bw * 2.2)]
             max_h = max(bh * 1.2, min(free_h, bh + em * 1.4))
@@ -636,7 +648,7 @@ class OverlayWindow:
         em = max(10, min(96, round(b.font_px)))  # cỡ chữ ngang chữ gốc
         free_w, free_h = self._free_space(bx, by, bw, bh, others, self.region)
         item = c.create_text(x + 2, y, text=text, anchor="nw", fill=fg)
-        self._fit_text(item, x + 2, bw - 4, bh, em, free_w - 4, free_h, len(b.lines) == 1)
+        self._fit_text(item, x + 2, bw - 4, bh, em, free_w - 4, free_h, len(b.lines) == 1, b.column_w)
         x0, y0, x1, y1 = c.bbox(item)
         rect = c.create_rectangle(min(x, x0) - 3, min(y, y0) - 2, max(x + bw, x1) + 3, max(y + bh, y1) + 2,
                                   fill=bg, outline="")
@@ -929,7 +941,7 @@ class App:
             "region": None, "ocr_lang": "en-US" if "en-US" in self.ocr_langs else self.ocr_langs[0],
             "target": "vi", "mode": "overlay", "interval": 700, "opacity": 1.0,
             "show_orig": False, "panel_geometry": None, "auto_color": True,
-            "ignore_stats": True, "ignore_words": "", "progressive": True,
+            "ignore_stats": True, "ignore_words": "", "progressive": True, "reader": "auto",
             "close_to_tray": True, "mymemory_email": "", "engine": "online", "offline_unload_minutes": 5, "hotkeys": {k: dict(v) for k, v in DEFAULT_HOTKEYS.items()},
         }
         self._load_config()
@@ -1004,91 +1016,98 @@ class App:
         cb.grid(row=1, column=1, columnspan=2, sticky="ew")
         cb.bind("<<ComboboxSelected>>", lambda e: (self._set("ocr_lang", self.ocr_var.get()), self._pair_changed()))
 
-        ttk.Label(f, text="Dịch sang:").grid(row=2, column=0, sticky="w", pady=3)
+        ttk.Label(f, text="Bộ đọc chữ:").grid(row=2, column=0, sticky="w", pady=3)
+        self.reader_var = tk.StringVar(value=READERS.get(self.cfg["reader"], READERS["auto"]))
+        cb = ttk.Combobox(f, textvariable=self.reader_var, values=list(READERS.values()), state="readonly", width=24)
+        cb.grid(row=2, column=1, columnspan=2, sticky="ew")
+        cb.bind("<<ComboboxSelected>>", lambda e: self._set(
+            "reader", next(k for k, v in READERS.items() if v == self.reader_var.get())))
+
+        ttk.Label(f, text="Dịch sang:").grid(row=3, column=0, sticky="w", pady=3)
         names = list(TARGET_LANGS)
         cur = next((n for n, c in TARGET_LANGS.items() if c == self.cfg["target"]), names[0])
         self.target_var = tk.StringVar(value=cur)
         cb = ttk.Combobox(f, textvariable=self.target_var, values=names, state="readonly", width=24)
-        cb.grid(row=2, column=1, columnspan=2, sticky="ew")
+        cb.grid(row=3, column=1, columnspan=2, sticky="ew")
         cb.bind("<<ComboboxSelected>>", lambda e: (self._set("target", TARGET_LANGS[self.target_var.get()]),
                                                      self._pair_changed()))
 
-        ttk.Label(f, text="Dịch bằng:").grid(row=3, column=0, sticky="w", pady=3)
+        ttk.Label(f, text="Dịch bằng:").grid(row=4, column=0, sticky="w", pady=3)
         self.engine_var = tk.StringVar(value=ENGINES[self.cfg["engine"]])
         cb = ttk.Combobox(f, textvariable=self.engine_var, values=list(ENGINES.values()),
                           state="readonly", width=24)
-        cb.grid(row=3, column=1, sticky="ew")
+        cb.grid(row=4, column=1, sticky="ew")
         cb.bind("<<ComboboxSelected>>", lambda e: self._engine_changed())
         self.model_btn = ttk.Button(f, command=self.download_model)
-        self.model_btn.grid(row=3, column=2, sticky="ew", padx=(6, 0))
+        self.model_btn.grid(row=4, column=2, sticky="ew", padx=(6, 0))
         self._refresh_model_btn()
 
-        ttk.Label(f, text="Hiển thị:").grid(row=4, column=0, sticky="w", pady=3)
+        ttk.Label(f, text="Hiển thị:").grid(row=5, column=0, sticky="w", pady=3)
         self.mode_var = tk.StringVar(value=self.cfg["mode"])
         mf = ttk.Frame(f)
-        mf.grid(row=4, column=1, columnspan=2, sticky="w")
+        mf.grid(row=5, column=1, columnspan=2, sticky="w")
         for key, label in MODES.items():
             ttk.Radiobutton(mf, text=label, value=key, variable=self.mode_var,
                             command=self._mode_changed).pack(side="left", padx=(0, 10))
 
-        ttk.Label(f, text="Chu kỳ (ms):").grid(row=5, column=0, sticky="w", pady=3)
+        ttk.Label(f, text="Chu kỳ (ms):").grid(row=6, column=0, sticky="w", pady=3)
         self.interval_var = tk.IntVar(value=self.cfg["interval"])
         sp = ttk.Spinbox(f, from_=200, to=5000, increment=100, textvariable=self.interval_var, width=8,
                          command=self._interval_changed)
-        sp.grid(row=5, column=1, sticky="w")
+        sp.grid(row=6, column=1, sticky="w")
         sp.bind("<FocusOut>", lambda e: self._interval_changed())
 
-        ttk.Label(f, text="Độ mờ:").grid(row=6, column=0, sticky="w", pady=3)
+        ttk.Label(f, text="Độ mờ:").grid(row=7, column=0, sticky="w", pady=3)
         self.opacity_var = tk.DoubleVar(value=self.cfg["opacity"])
         ttk.Scale(f, from_=0.4, to=1.0, variable=self.opacity_var,
                   command=lambda v: (self._set("opacity", round(float(v), 2)), self._redraw())
-                  ).grid(row=6, column=1, columnspan=2, sticky="ew")
+                  ).grid(row=7, column=1, columnspan=2, sticky="ew")
 
         self.color_var = tk.BooleanVar(value=self.cfg["auto_color"])
         ttk.Checkbutton(f, text="Màu nền giống chữ gốc (chế độ đè)", variable=self.color_var,
                         command=lambda: (self._set("auto_color", self.color_var.get()), self._redraw())
-                        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(3, 0))
+                        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(3, 0))
 
         self.orig_var = tk.BooleanVar(value=self.cfg["show_orig"])
         ttk.Checkbutton(f, text="Hiện cả chữ gốc (khung riêng)", variable=self.orig_var,
                         command=lambda: (self._set("show_orig", self.orig_var.get()), self._redraw())
-                        ).grid(row=8, column=0, columnspan=3, sticky="w")
+                        ).grid(row=9, column=0, columnspan=3, sticky="w")
 
         self.stats_var = tk.BooleanVar(value=self.cfg["ignore_stats"])
         ttk.Checkbutton(f, text="Bỏ qua thông số FPS / ping / ms / mã số", variable=self.stats_var,
                         command=lambda: self._set("ignore_stats", self.stats_var.get())
-                        ).grid(row=9, column=0, columnspan=3, sticky="w")
-        ttk.Label(f, text="Bỏ qua dòng có:").grid(row=10, column=0, sticky="w", pady=3)
+                        ).grid(row=10, column=0, columnspan=3, sticky="w")
+        ttk.Label(f, text="Bỏ qua dòng có:").grid(row=11, column=0, sticky="w", pady=3)
         self.words_var = tk.StringVar(value=self.cfg["ignore_words"])
         we = ttk.Entry(f, textvariable=self.words_var)
-        we.grid(row=10, column=1, columnspan=2, sticky="ew")
+        we.grid(row=11, column=1, columnspan=2, sticky="ew")
         we.bind("<FocusOut>", lambda e: self._set("ignore_words", self.words_var.get()))
         we.bind("<Return>", lambda e: self._set("ignore_words", self.words_var.get()))
 
         self.prog_var = tk.BooleanVar(value=self.cfg["progressive"])
         ttk.Checkbutton(f, text="Dịch dần khi chữ đang chạy (cần mô hình offline)", variable=self.prog_var,
                         command=lambda: self._set("progressive", self.prog_var.get())
-                        ).grid(row=11, column=0, columnspan=3, sticky="w")
+                        ).grid(row=12, column=0, columnspan=3, sticky="w")
 
-        ttk.Separator(f).grid(row=12, column=0, columnspan=3, sticky="ew", pady=8)
+        ttk.Separator(f).grid(row=13, column=0, columnspan=3, sticky="ew", pady=8)
 
         self.tray_var = tk.BooleanVar(value=self.cfg["close_to_tray"])
         ttk.Checkbutton(f, text="Đóng / thu nhỏ → xuống khay hệ thống", variable=self.tray_var,
                         command=lambda: self._set("close_to_tray", self.tray_var.get())
-                        ).grid(row=13, column=0, columnspan=2, sticky="w")
+                        ).grid(row=14, column=0, columnspan=2, sticky="w")
         ttk.Button(f, text="Phím tắt...", command=lambda: HotkeyDialog(self)).grid(
-            row=13, column=2, rowspan=2, sticky="nsew", padx=(6, 0))
+            row=14, column=2, rowspan=2, sticky="nsew", padx=(6, 0))
 
         self.startup_var = tk.BooleanVar(value=startup_enabled())
         ttk.Checkbutton(f, text="Chạy cùng Windows (ẩn dưới khay)", variable=self.startup_var,
-                        command=self._startup_changed).grid(row=14, column=0, columnspan=2, sticky="w")
+                        command=self._startup_changed).grid(row=15, column=0, columnspan=2, sticky="w")
 
         self.start_btn = ttk.Button(f, command=self.toggle)
-        self.start_btn.grid(row=15, column=0, columnspan=3, sticky="ew", pady=(10, 4))
+        self.start_btn.grid(row=16, column=0, columnspan=3, sticky="ew", pady=(10, 4))
 
         self.status_var = tk.StringVar()
         ttk.Label(f, textvariable=self.status_var, foreground="#555", wraplength=340).grid(
-            row=16, column=0, columnspan=3, sticky="w")
+            row=17, column=0, columnspan=3, sticky="w")
         self._refresh_labels()
 
     def _refresh_labels(self):

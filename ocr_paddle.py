@@ -7,6 +7,7 @@ Cùng cách dùng với WindowsOcr trong ocr_engine.py. Mỗi lần quét:
 from __future__ import annotations
 
 import logging
+import time
 
 import cv2
 import numpy as np
@@ -84,7 +85,11 @@ class PaddleOcr:
         if "DmlExecutionProvider" not in providers:
             raise RuntimeError("không dùng được GPU (DirectML)")
         blank = np.full((REC_HEIGHT, 64, 3), 40, np.uint8)
-        self._detect(np.zeros((1080, 1920, 3), np.uint8))
+        full = np.zeros((1080, 1920, 3), np.uint8)
+        self._detect(full)  # lần đầu GPU phải chuẩn bị nên rất chậm, không tính
+        start = time.perf_counter()
+        self._detect(full)
+        self.startup_ms = (time.perf_counter() - start) * 1000
         for w in REC_WIDTHS:
             self._read_lines([cv2.resize(blank, (w - 8, REC_HEIGHT))])
         self.lines_read = 0

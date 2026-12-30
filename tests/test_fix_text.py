@@ -17,6 +17,7 @@ class FixTextTests(unittest.TestCase):
 
     def test_words_glued_together(self):
         self.check([('"Ioversleptagain!"', '"I overslept again!"'),
+                    ("MaybeIshouldjust run", "Maybe I should just run"),
                     ("Iwonder if", "I wonder if"),
                     ("I wonderif anyone will", "I wonder if anyone will"),
                     ("there beforethe first bellrings.", "there before the first bell rings.")])
