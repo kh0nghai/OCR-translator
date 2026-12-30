@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from offline_translator import OfflineRouter
+from offline_translator import OfflineRouter, clean_short_output
 
 _DIGITS = re.compile(r"\d+")
 CACHE_PATH = Path(__file__).resolve().with_name("translation_cache.json")
@@ -129,7 +129,9 @@ class Translator:
         self.templates: dict[str, tuple[list[str], str]] = {}
         self._dirty = 0
         try:
-            self.cache = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+            saved = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
+            # làm sạch bản dịch lặp từ do bản cũ lưu lại ("gas gas gas ...")
+            self.cache = {k: clean_short_output(v, k.split("\t", 1)[-1]) for k, v in saved.items()}
         except (OSError, ValueError):
             pass
 
