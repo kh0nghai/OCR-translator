@@ -35,6 +35,7 @@ class Line:
 class Block:
     """Một đoạn chữ gồm nhiều dòng liền nhau (dịch cả đoạn cho đúng ngữ cảnh)."""
     lines: list[Line]
+    column_w: int = 0      # bề ngang cột chữ chứa khung này (tooltip, menu); 0 = không rõ
     bg: str | None = None  # màu nền lấy mẫu từ ảnh gốc, vd "#1e2a38"
     fg: str | None = None  # màu chữ tương phản với nền
     # Theo dõi chuyển động (để khung dịch bám theo chữ đang di chuyển một cách mượt mà)
@@ -63,31 +64,8 @@ class Block:
 
     @property
     def segments(self) -> list[str]:
-        """Chia đoạn thành các phần giống cách xuống dòng của chữ gốc, mỗi phần dịch riêng:
-        - xuống dòng thật: dòng sau bắt đầu bằng gạch đầu dòng (+ - • * ·), dòng trước kết thúc câu
-          (. ! ? :), hoặc dòng trước/sau là dòng toàn số/ký hiệu (ô chỉ số "100 / Barrier HP"),
-          hoặc từ đầu của dòng sau vẫn vừa chỗ ở cuối dòng trước -> game chủ ý xuống dòng
-          (tooltip "Grappling Hook / Equipable / ...");
-        - còn lại là chữ tự xuống dòng giữa câu/cụm từ ("Spirit / Shielding", "…a very brief /
-          Barrier.") -> nối lại để dịch cả cụm cho đúng nghĩa."""
-        def non_text(s: str) -> bool:
-            return sum(c.isalpha() for c in s) < 2
-
-        widest = max(ln.w for ln in self.lines)
-        parts = [self.lines[0].text.strip()]
-        for prev, cur in zip(self.lines, self.lines[1:]):
-            t = cur.text.strip()
-            hard = (
-                t[:1] in "+-−–—•*·▪►✓"
-                or prev.text.rstrip().endswith((".", "!", "?", ":", "。", "！", "？"))
-                or non_text(prev.text) or non_text(t)
-                or prev.w + 0.4 * prev.h + cur.first_word_w < 0.97 * widest
-            )
-            if hard:
-                parts.append(t)
-            else:
-                parts[-1] = f"{parts[-1]} {t}"
-        return [p for p in parts if p]
+        """Các phần dịch riêng. Mỗi khung là đúng một câu (xem group_lines) nên chỉ có một phần."""
+        return [self.text]
 
     @property
     def font_px(self) -> float:
@@ -432,25 +410,75 @@ def _line_em(ln: Line) -> float:
     return ln.h / 0.72  # dòng toàn số/ký hiệu: cao ≈ chữ hoa
 
 
-def group_lines(lines: list[Line]) -> list[Block]:
-    """Gộp các dòng gần nhau (theo chiều dọc, chồng nhau theo chiều ngang) thành đoạn."""
-    lines = sorted(lines, key=lambda l: (l.y, l.x))
-    blocks: list[Block] = []
-    for ln in lines:
-        target = None
-        for b in reversed(blocks):
-            last = b.lines[-1]
+def _letters(text: str) -> int:
+    return sum(c.isalpha() for c in text)
+
+
+_LINKING_WORDS = frozenset("a an the of to in on at by for from with and or but nor as is are was were be your my "
+                           "their its his her our this that than then if when while into onto per not no".split())
+
+
+def _next_word_had_room(prev: Line, cur: Line, widest: float) -> bool:
+    """Từ đầu của dòng sau vẫn vừa chỗ ở cuối dòng trước -> game chủ ý xuống dòng."""
+    return prev.w + 0.4 * prev.h + cur.first_word_w < 0.97 * widest
+
+
+def _is_wrapped(prev: Line, cur: Line, column: list[Line], widest: float, is_list: bool) -> bool:
+    """`cur` là phần tiếp của câu ở `prev` (bị ngắt vì hết chỗ)? Mặc định là KHÔNG."""
+    a, b = prev.text.strip(), cur.text.strip()
+    if b[0] in "+-−–—•*·▪►✓" or a.endswith(":") or _letters(a) < 2 or _letters(b) < 2:
+        return False
+    long_line = len(a.split()) >= 4
+    full = not _next_word_had_room(prev, cur, widest)
+    if b[0].islower():
+        return long_line or (full and not a[0].islower())
+    if a.endswith(",") or a.split()[-1] in _LINKING_WORDS:  # chữ thường: "Autosave On" là trạng thái
+        return full
+    if long_line or not a.isascii():  # chữ Nhật/Trung không có khoảng trắng
+        return full and not is_list
+    # nhãn ngắn căn giữa bị ngắt làm hai: "Spirit / Shielding"
+    centered = abs((prev.x + prev.w / 2) - (cur.x + cur.w / 2)) <= 3 and abs(prev.x - cur.x) >= 1
+    close = cur.y - (prev.y + prev.h) < 0.6 * prev.h
+    plain = not any(c.isdigit() or c == ":" for c in a + b)
+    return len(column) == 2 and centered and close and plain and len(b.split()) <= 3
+
+
+def _columns(lines: list[Line]) -> list[list[Line]]:
+    """Xếp các dòng cùng cỡ chữ, sát nhau theo chiều dọc vào từng cột (tooltip, menu, đoạn văn)."""
+    columns: list[list[Line]] = []
+    for ln in sorted(lines, key=lambda l: (l.y, l.x)):
+        for col in reversed(columns):
+            last = col[-1]
             gap = ln.y - (last.y + last.h)
             h = max(last.h, ln.h)
             overlap = min(last.x + last.w, ln.x + ln.w) - max(last.x, ln.x)
-            # so cỡ font ước lượng (không so chiều cao thô: dòng có/không có chữ thòng xuống
-            # cao khác nhau ~25% dù cùng cỡ) -> tách được tiêu đề khỏi giá tiền bên dưới
-            similar_size = 0.7 < _line_em(ln) / max(_line_em(last), 1) < 1.43
-            if -0.3 * h < gap < 0.9 * h and overlap > -0.5 * h and similar_size:
-                target = b
+            # so cỡ font ước lượng, không so chiều cao thô (có chữ g/p/y thì khung cao hơn)
+            same_size = 0.7 < _line_em(ln) / max(_line_em(last), 1) < 1.43
+            if -0.3 * h < gap < 0.9 * h and overlap > -0.5 * h and same_size:
+                col.append(ln)
                 break
-        if target:
-            target.lines.append(ln)
         else:
-            blocks.append(Block([ln]))
+            columns.append([ln])
+    return columns
+
+
+def group_lines(lines: list[Line]) -> list[Block]:
+    """Mỗi dòng là một khung riêng; chỉ nối các dòng khi có dấu hiệu rõ là câu bị ngắt."""
+    blocks: list[Block] = []
+    for col in _columns(lines):
+        widest = max(ln.w for ln in col)
+        pairs = list(zip(col, col[1:]))
+        deliberate = sum(_next_word_had_room(a, b, widest) and not b.text.strip()[:1].islower() for a, b in pairs)
+        is_list = deliberate * 2 >= len(pairs) if pairs else False
+        here = [Block([col[0]])]
+        for prev, cur in pairs:
+            if _is_wrapped(prev, cur, col, widest, is_list):
+                here[-1].lines.append(cur)
+            else:
+                here.append(Block([cur]))
+        if len(col) >= 3:
+            right = max(ln.x + ln.w for ln in col)
+            for b in here:
+                b.column_w = int(right - b.bbox[0])
+        blocks += here
     return blocks

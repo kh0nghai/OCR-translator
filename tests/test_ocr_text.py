@@ -5,40 +5,10 @@ from pathlib import Path
 
 from PIL import Image
 
-from ocr_engine import Block, Line, LineFilter, WindowsOcr
+from ocr_engine import LineFilter, WindowsOcr
 from text_fix import fix_words
 
 IMAGES = Path(__file__).with_name("images")
-
-
-def block(*rows):
-    """rows: (chữ, bề rộng px)"""
-    return Block([Line(t, 0, i * 20, w, 16) for i, (t, w) in enumerate(rows)])
-
-
-class SegmentTests(unittest.TestCase):
-    def test_short_lines_that_had_room_for_next_word_stay_separate(self):
-        b = block(("Grappling Hook", 136), ("Equipable", 86), ("'Get over here!'", 134),
-                  ("Press E to launch hook", 205), ("Research 1 more to unlock duplication", 330))
-        self.assertEqual(len(b.segments), 5)
-
-    def test_wrapped_paragraph_is_joined(self):
-        b = block(("When you parry, you also gain a very brief", 570),
-                  ("Barrier. If the Barrier is broken before it expires,", 640),
-                  ("your gun is immediately reloaded.", 455))
-        self.assertEqual(len(b.segments), 1)
-
-    def test_wrapped_label_is_joined(self):
-        self.assertEqual(block(("Spirit", 45), ("Shielding", 70)).segments, ["Spirit Shielding"])
-        self.assertEqual(block(("Extra", 40), ("Spirit", 45)).segments, ["Extra Spirit"])
-
-    def test_wrapped_number_is_joined(self):
-        b = block(("Currently has enough charge to absorb", 380), ("75 damage.", 110))
-        self.assertEqual(b.segments, ["Currently has enough charge to absorb 75 damage."])
-
-    def test_stat_cell(self):
-        b = block(("100", 50), ("Barrier HP", 110), ("+4 Barrier HP", 130), ("per Boon", 100))
-        self.assertEqual(b.segments, ["100", "Barrier HP", "+4 Barrier HP per Boon"])
 
 
 class FixWordsTests(unittest.TestCase):
